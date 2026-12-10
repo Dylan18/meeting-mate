@@ -41,6 +41,10 @@ SYSTEM_MEETING = (
 CHUNK_CHARS = 9000
 _REDUCE_WORKERS = 3
 _MAX_TOKENS_CAP = 8000
+# 输出触顶最多补几次额度（推理模型可能连续几档都被思考吃光）
+_TOKENS_BUMPS = 3
+# 已经确认不支持 enable_thinking 的模型名（第一次 400 后就别再加这个字段）
+_NO_THINKING: set[str] = set()
 _RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 # 内容风控是概率性的：同一段文本重复请求，实测约 1/3 会被拒。所以这类
 # "拒绝"要当临时故障重试，绝不能当成模型回答写进纪要。
@@ -81,10 +85,10 @@ def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
          cfg: dict | None = None) -> str:
     c = _cfg(cfg)
     budget = max_tokens
-    bumped = False
+    bumps = 0
     refused = 0
     while True:
-        content, finish = _request(c, messages, budget, temperature)
+        content, finish, usage = _request(c, messages, budget, temperature)
         if is_refusal(content):
             refused += 1
             if refused <= _REFUSAL_RETRY:
@@ -93,17 +97,27 @@ def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
                 continue
             raise LLMRefused(content.strip()[:160] or "请求被服务端拒绝")
         if finish == "length":
-            if not bumped and budget < _MAX_TOKENS_CAP:
-                budget = min(_MAX_TOKENS_CAP, int(budget * 1.8))
-                bumped = True
-                log_exc("llm.chat 输出触顶，加倍重试", f"{max_tokens} → {budget}", level=30)
+            if bumps < _TOKENS_BUMPS and budget < _MAX_TOKENS_CAP:
+                # 推理模型（本地 local_llm 就是）把「思考」也算进 max_tokens：
+                # 额度不够时它会闷头想完整整一档，正文一个字都不剩。所以补额度不能
+                # 只按倍数放大，还要加上它这次实际烧掉的思考量，再留一截给正文。
+                think = int((usage.get("completion_tokens_details") or {})
+                            .get("reasoning_tokens") or 0)
+                budget = min(_MAX_TOKENS_CAP, max(int(budget * 1.8), budget + think + 700))
+                bumps += 1
+                log_exc("llm.chat 输出触顶，加大额度重试",
+                        f"{max_tokens} → {budget}（本次思考 {think} tokens）", level=30)
                 continue
+            if not content.strip():
+                # 只带回一句警告的空正文，比报错更糟：调用方会当成成功，写出一份空日报
+                raise LLMError("模型把输出额度全用在思考上了，没有产出正文")
             # 拉满还截断：保留已有内容，但必须让用户知道少了尾巴
             return "> ⚠️ 输出达到模型上限，以下内容可能不完整，建议缩短录音时长后重试。\n\n" + _clean(content)
         return _clean(content)
 
 
-def _request(c: dict, messages: list[dict], max_tokens: int, temperature: float) -> tuple[str, str]:
+def _request(c: dict, messages: list[dict], max_tokens: int,
+             temperature: float) -> tuple[str, str, dict]:
     base = (c.get("base_url") or "").rstrip("/")
     if not base:
         raise LLMError("未配置 LLM 接口地址")
@@ -117,6 +131,12 @@ def _request(c: dict, messages: list[dict], max_tokens: int, temperature: float)
         "max_tokens": max_tokens,
         "stream": False,
     }
+    model = payload["model"]
+    if model not in _NO_THINKING:
+        # 整理日报/纪要是"改写"不是"解题"，思考过程对这个任务几乎没有价值，
+        # 但推理模型会把它算进 max_tokens：一整天 20K 字的输入能让它想满 8000
+        # 额度，正文一个字都不剩。关掉思考是最直接的解法。
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
     timeout = int(c.get("timeout", 180))
     last: Exception | None = None
     for attempt in range(3):
@@ -137,6 +157,13 @@ def _request(c: dict, messages: list[dict], max_tokens: int, temperature: float)
         else:
             if r.status_code == 200:
                 return _parse(r)
+            if r.status_code in (400, 422) and "chat_template_kwargs" in payload:
+                # 这个服务端不认这个字段：记住并立刻去掉重发，别让用户看到 400
+                _NO_THINKING.add(model)
+                payload.pop("chat_template_kwargs", None)
+                log_exc("llm 服务端不支持 enable_thinking，已自动退回默认", model, level=20)
+                last = LLMError(f"接口返回 {r.status_code}")
+                continue
             if r.status_code in _RETRY_STATUS and attempt < 2:
                 last = LLMError(f"接口返回 {r.status_code}")
             else:
@@ -146,15 +173,29 @@ def _request(c: dict, messages: list[dict], max_tokens: int, temperature: float)
     raise last or LLMError("请求失败")
 
 
-def _parse(r) -> tuple[str, str]:
+def _parse(r) -> tuple[str, str, dict]:
     try:
         data = r.json()
         choice = data["choices"][0]
         content = choice["message"]["content"] or ""
         finish = str(choice.get("finish_reason") or "")
+        usage = data.get("usage") or {}
     except Exception as e:
         raise LLMError(f"返回格式异常：{r.text[:300]}") from e
-    return content, finish
+    return content, finish, usage
+
+
+_WARN_BANNER = "> ⚠️ 输出达到模型上限"
+
+
+def _strip_banner(text: str) -> str:
+    """去掉"内容可能不完整"的警告横幅。
+
+    横幅只该给用户看。分段提炼时如果每段都带回一条，再拼进最终提示词，
+    就等于让模型在几十条警告里做归纳，正文反而被挤没了（12-09 那份空日报就是这么来的）。
+    """
+    lines = [ln for ln in (text or "").splitlines() if not ln.startswith(_WARN_BANNER)]
+    return "\n".join(lines).strip()
 
 
 def _clean(text: str) -> str:
@@ -212,7 +253,7 @@ def _reduce(chunks: list[str], style_hint: str, cfg: dict | None = None,
     with ThreadPoolExecutor(max_workers=min(_REDUCE_WORKERS, total)) as pool:
         futures = {pool.submit(one, i): i for i in range(total)}
         for fut, i in futures.items():
-            results[i] = fut.result()
+            results[i] = _strip_banner(fut.result())
     return f"【分段要点汇总】\n{style_hint}\n" + "\n\n".join(r for r in results if r)
 
 

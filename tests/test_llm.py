@@ -149,3 +149,80 @@ def test_chat_raises_refused_after_retries(monkeypatch):
     with pytest.raises(llm.LLMRefused) as ei:
         llm.chat([{"role": "user", "content": "x"}], cfg=CFG)
     assert "high risk" in str(ei.value)
+
+
+def _ok_usage(content, finish="stop", reasoning=0):
+    return FakeResp(200, {
+        "choices": [{"message": {"content": content}, "finish_reason": finish}],
+        "usage": {"completion_tokens_details": {"reasoning_tokens": reasoning}},
+    })
+
+
+def test_chat_budget_adds_reasoning_tokens(monkeypatch):
+    """推理模型的「思考」也吃 max_tokens，补额度要加上它这次烧掉的思考量。
+
+    现场表现：本地 local_llm 上 max_tokens=300 时，300 全用在思考上，正文 0 字，
+    finish_reason 却是 length —— 只按倍数放大不够，得把思考量补回去。
+    """
+    calls = []
+
+    def fake_post(url, **kw):
+        budget = __import__("json").loads(kw["data"])["max_tokens"]
+        calls.append(budget)
+        if len(calls) == 1:
+            return _ok_usage("", finish="length", reasoning=900)
+        return _ok_usage("日报正文", reasoning=300)
+
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+    out = llm.chat([{"role": "user", "content": "x"}], max_tokens=1200, cfg=CFG)
+    assert out == "日报正文"
+    assert calls[1] >= 1200 + 900, f"没把思考量补进额度: {calls}"
+
+
+def test_chat_raises_when_all_budget_burned_on_reasoning(monkeypatch):
+    """拉满额度还只有空正文 → 必须报错，不能返回一句横幅。
+
+    以前这里返回「> ⚠️ 输出达到模型上限」当正文，调用方当成成功，写出了一份空日报。
+    """
+    monkeypatch.setattr(llm.requests, "post",
+                        lambda *a, **k: _ok_usage("", finish="length", reasoning=8000))
+    with pytest.raises(llm.LLMError):
+        llm.chat([{"role": "user", "content": "x"}], max_tokens=100, cfg=CFG)
+
+
+def test_reduce_strips_warning_banner(monkeypatch):
+    """分段提炼的横幅不能拼进下一步提示词。"""
+    assert llm._strip_banner("> ⚠️ 输出达到模型上限，以下内容可能不完整。\n\n要点一") == "要点一"
+    assert llm._strip_banner("要点一") == "要点一"
+
+
+def test_chat_disables_thinking_for_summarising(monkeypatch):
+    """整理类任务关掉思考：推理模型的思考会挤占 max_tokens，把正文挤没。"""
+    seen = {}
+
+    def fake_post(url, **kw):
+        seen.clear()
+        seen.update(__import__("json").loads(kw["data"]))
+        return _ok("正文")
+
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+    llm.chat([{"role": "user", "content": "x"}], max_tokens=100, cfg=dict(CFG, model="m1"))
+    assert seen.get("chat_template_kwargs") == {"enable_thinking": False}
+
+
+def test_chat_falls_back_when_server_rejects_thinking_flag(monkeypatch):
+    """服务端不认这个字段（400）时自动去掉重发，并记住别再发。"""
+    payloads = []
+
+    def fake_post(url, **kw):
+        body = __import__("json").loads(kw["data"])
+        payloads.append(body)
+        if "chat_template_kwargs" in body:
+            return FakeResp(400, text='{"error":"unknown field chat_template_kwargs"}')
+        return _ok("正文")
+
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+    out = llm.chat([{"role": "user", "content": "x"}], max_tokens=100, cfg=dict(CFG, model="m400"))
+    assert out == "正文"
+    assert "chat_template_kwargs" not in payloads[-1]
+    assert "m400" in llm._NO_THINKING
