@@ -302,6 +302,8 @@
       $("inKey").value = llm.api_key || "";
       $("inModel").value = llm.model || "";
       $("testMsg").textContent = "";
+      $("llmProfile").textContent = s.llm_profile ? "当前生效：" + s.llm_profile : "";
+      $("modelList").innerHTML = "";
 
       openSheet("sheetSettings");
     } catch (e) {
@@ -356,17 +358,27 @@
     const api = py(); if (!api) return;
     const msg = $("testMsg");
     const btn = $("btnTest");
-    msg.textContent = "测试中…";
+    const cfg = {
+      base_url: $("inBase").value.trim(),
+      api_key: $("inKey").value.trim(),
+      model: $("inModel").value.trim(),
+    };
+    msg.textContent = "检测中…（要发几次小请求，约 10 秒）";
     msg.style.color = "#7A8494";
     btn.disabled = true;
     try {
-      const r = await api.test_llm({
-        base_url: $("inBase").value.trim(),
-        api_key: $("inKey").value.trim(),
-        model: $("inModel").value.trim(),
-      });
+      // 顺手把模型候选拉下来，用户就不用背模型 id 了
+      api.list_llm_models(cfg).then((m) => {
+        const list = $("modelList");
+        list.innerHTML = "";
+        ((m && m.models) || []).slice(0, 300).forEach((id) => list.appendChild(new Option(id, id)));
+      }).catch(() => {});
+      const r = await api.test_llm(cfg);
       msg.textContent = r.msg || (r.ok ? "连接成功" : "失败");
       msg.style.color = r.ok ? "#12A150" : "#E5484D";
+      if (r.ok && r.profile) {
+        $("llmProfile").textContent = "当前生效：" + (r.msg || "").replace(/^连接成功 · /, "");
+      }
     } catch (e) {
       msg.textContent = "测试失败";
       msg.style.color = "#E5484D";

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import pytest
 
-from app import llm
+from app import llm, model_profile
 
 
 class FakeResp:
@@ -29,10 +29,10 @@ CFG = {"base_url": "http://fake/v1", "api_key": "sk-test", "model": "m", "timeou
 @pytest.fixture(autouse=True)
 def no_sleep(monkeypatch):
     monkeypatch.setattr(llm.time, "sleep", lambda *_: None)
-    # 这两个是跨请求累积的进程级缓存，用例之间必须隔离，
-    # 否则前一个用例「服务端 500」会把 CFG 里的模型名记进黑名单，影响后面的判断
-    monkeypatch.setattr(llm, "_NO_THINKING", set())
-    monkeypatch.setattr(llm, "_MODEL_OUTPUT_CAP", {})
+    # 能力档案（学到的额度上限 / 不支持的思考字段等）会跨请求累积，用例之间必须隔离，
+    # 否则前一个用例「服务端 500」会把 CFG 里的模型名记成不支持思考，影响后面的判断
+    from app import model_profile
+    model_profile.reset_cache()
 
 
 def test_chunk_preserves_single_huge_line():
@@ -229,7 +229,7 @@ def test_chat_falls_back_when_server_rejects_thinking_flag(monkeypatch):
     out = llm.chat([{"role": "user", "content": "x"}], max_tokens=100, cfg=dict(CFG, model="m400"))
     assert out == "正文"
     assert "chat_template_kwargs" not in payloads[-1]
-    assert "m400" in llm._NO_THINKING
+    assert model_profile.resolve(dict(CFG, model="m400"))["thinking"]["mode"] == "none"
 
 
 # ---------------------------------------------------------------- 换模型时的兼容性
@@ -249,7 +249,8 @@ def test_switching_to_gateway_that_ignores_unknown_field(monkeypatch):
     out = llm.chat([{"role": "user", "content": "x"}], max_tokens=100,
                    cfg=dict(CFG, model="ignores-everything"))
     assert out == "日报正文"
-    assert "ignores-everything" not in llm._NO_THINKING
+    assert model_profile.resolve(
+        dict(CFG, model="ignores-everything"))["thinking"]["mode"] != "none"
 
 
 def test_switching_to_gateway_that_500s_on_unknown_field(monkeypatch):
@@ -264,7 +265,7 @@ def test_switching_to_gateway_that_500s_on_unknown_field(monkeypatch):
     out = llm.chat([{"role": "user", "content": "x"}], max_tokens=100,
                    cfg=dict(CFG, model="m500"))
     assert out == "日报正文"
-    assert "m500" in llm._NO_THINKING
+    assert model_profile.resolve(dict(CFG, model="m500"))["thinking"]["mode"] == "none"
 
 
 def test_switching_to_model_with_small_output_cap(monkeypatch):
@@ -282,10 +283,12 @@ def test_switching_to_model_with_small_output_cap(monkeypatch):
     out = llm.chat([{"role": "user", "content": "x"}], max_tokens=8000,
                    cfg=dict(CFG, model="small-cap"))
     assert out.endswith("完整正文")          # 触顶但仍保留了正文，带横幅
-    assert llm._MODEL_OUTPUT_CAP["small-cap"] <= 4096
+    assert model_profile.resolve(dict(CFG, model="small-cap"))["max_output"] <= 4096
     # 前两次是探路（服务端拒了），学会上限之后不能再发超限额度
     assert budgets[0] > 4096 and budgets[-1] <= 4096, budgets
-    assert "small-cap" not in llm._NO_THINKING, "额度问题被误判成不支持 enable_thinking"
+    assert model_profile.resolve(
+        dict(CFG, model="small-cap"))["thinking"]["mode"] != "none", \
+        "额度问题被误判成不支持关思考的字段"
 
 
 def test_empty_body_with_stop_raises(monkeypatch):

@@ -132,11 +132,17 @@
             <button class="key-eye" id="btnEye" type="button" aria-label="显示或隐藏 API Key">显示</button>
           </div>
         </div>
-        <div class="field"><label>模型名</label><input type="text" id="inModel" placeholder="deepseek-chat" autocomplete="off"></div>
+        <div class="field">
+          <label>模型名</label>
+          <input type="text" id="inModel" placeholder="deepseek-chat" autocomplete="off" list="modelList">
+          <datalist id="modelList"></datalist>
+        </div>
+        <p class="hint" id="llmProfile"></p>
         <div class="test-row">
-          <button class="btn mini" id="btnTest">测试连接</button>
+          <button class="btn mini" id="btnTest">测试并检测能力</button>
           <span class="test-msg" id="testMsg"></span>
         </div>
+        <p class="hint">换模型只改上面三项就行：思考开关的写法、输出上限、分块大小都会在检测时自动探出来并记住。</p>
       </div>
 
       <div class="group">

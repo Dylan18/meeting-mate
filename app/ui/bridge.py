@@ -8,7 +8,7 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-from .. import llm, store
+from .. import llm, model_profile, probe, store
 from ..assistant import Assistant
 from ..audio import list_devices
 from ..config import DATA_DIR, LOG_DIR, REPORT_DIR, config, parse_hhmm
@@ -108,6 +108,7 @@ class Bridge:
         self.count_today = len(store.load_segments())
         self._closing = False
         self._daily_fail_at: dict[str, float] = {}
+        self._probing = False        # 换模型后的后台探测是否在跑（避免并发重复探）
         # 测试里传 False：否则调度线程会在后台触发真实的定时日报（会调 LLM、写报告）
         if start_scheduler:
             threading.Thread(target=self._scheduler, daemon=True, name="scheduler").start()
@@ -219,6 +220,9 @@ class Bridge:
             "always_on_top": config.get("always_on_top", False),
             "auto_listen": config.get("auto_listen", True),
             "llm": config.llm,
+            # 当前生效的能力档案（可能来自探测 / 预置 / 手填），设置面板里给用户看
+            "llm_profile": (model_profile.describe(model_profile.resolve())
+                            if config.llm_ready() else ""),
         }
 
     def save_settings(self, patch: dict) -> dict:
@@ -237,6 +241,7 @@ class Bridge:
             clean["daily_report_time"] = normalized
 
         before = {k: config.get(k) for k in _RESTART_KEYS}
+        llm_before = config.llm
         config.update(clean)
 
         if self._window is not None:
@@ -251,8 +256,33 @@ class Bridge:
         if changed and self._asst.listening:
             self._asst.restart_listening()
             restarted = True
+        # 换了模型/地址之后悄悄探一次：用户没点「测试并检测能力」也能在晚上跑日报前
+        # 把额度、思考写法、分块备好。放后台，保存本身不因此变慢。
+        llm_after = config.llm
+        llm_switched = (llm_before.get("base_url") != llm_after.get("base_url")
+                        or llm_before.get("model") != llm_after.get("model"))
+        if llm_switched and config.llm_ready():
+            self._probe_quietly()
         msg = "设置已保存" + ("，音频已按新设置重启" if restarted else "")
         return {"ok": True, "msg": msg, "restarted": restarted, "state": self.state()}
+
+    def _probe_quietly(self) -> None:
+        """换模型后的后台自适配。失败了也不打扰用户——运行期还有报错学习兜底。"""
+        if self._probing:
+            return
+        self._probing = True
+
+        def run() -> None:
+            try:
+                prof, summary = probe.detect(config.llm)
+                self._push("notice", "已自动适配新模型：" + summary)
+                log_exc("换模型后自动探测完成", summary, level=20)
+            except Exception as e:
+                log_exc("换模型后自动探测失败（不影响使用）", e, level=20)
+            finally:
+                self._probing = False
+
+        threading.Thread(target=run, name="probe-llm", daemon=True).start()
 
     def get_recent(self, n: int = 40) -> list[dict]:
         recs = store.load_segments()
@@ -273,19 +303,38 @@ class Bridge:
         }
 
     def test_llm(self, cfg: dict) -> dict:
-        """只测传入的配置，绝不改写/落盘 settings.json。"""
+        """连接测试，顺手把模型能力探测出来写进档案。
+
+        只写 `data/model_profiles.json`，绝不改写 settings.json —— 用户可能只是
+        在比较几个模型，点一下测试不该动他保存的配置。
+        """
         saved = config.llm
         merged = {
             "base_url": (cfg or {}).get("base_url") or saved.get("base_url"),
             "api_key": (cfg or {}).get("api_key") or saved.get("api_key"),
             "model": (cfg or {}).get("model") or saved.get("model"),
-            "timeout": min(int(saved.get("timeout", 180)), 45),   # 测试别让人干等三分钟
+            # 测试别让人干等三分钟；探测本身要发好几次小请求
+            "timeout": min(int(saved.get("timeout", 180)), 45),
+            "overrides": saved.get("overrides") or {},
         }
         try:
-            llm.test_connection(merged)
-            return {"ok": True, "msg": "连接成功"}
+            prof, summary = probe.detect(merged)
+            return {"ok": True, "msg": "连接成功 · " + summary, "profile": prof}
         except Exception as e:
-            return {"ok": False, "msg": str(e)[:120]}
+            return {"ok": False, "msg": str(e)[:200]}
+
+    def list_llm_models(self, cfg: dict | None = None) -> dict:
+        """模型名候选：让用户从列表里挑，而不是背模型 id。"""
+        saved = config.llm
+        merged = {
+            "base_url": (cfg or {}).get("base_url") or saved.get("base_url"),
+            "api_key": (cfg or {}).get("api_key") or saved.get("api_key"),
+            "timeout": 20,
+        }
+        try:
+            return {"ok": True, "models": probe.fetch_models(merged)["models"]}
+        except Exception as e:
+            return {"ok": False, "models": [], "msg": str(e)[:120]}
 
     def list_reports(self) -> list[dict]:
         out = []

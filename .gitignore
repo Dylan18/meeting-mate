@@ -14,6 +14,9 @@ data/reports/
 data/meetings/
 data/logs/
 data/settings.json
+# 模型能力档案：每台机器的探测结果，不含密钥，但也不该跨机器复用
+data/model_profiles.json
+data/model_profiles.tmp
 data/_*
 
 # 系统与编辑器

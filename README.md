@@ -111,6 +111,23 @@ python -m venv .venv
 
 没配 Key 时不会报错：纪要/日报改用本地规则整理（分段时间轴 + 结论/行动项/风险），结构一样，只是语言不如大模型精炼。配好 Key 后点会议页的「重新整理」即可换成 AI 版本。
 
+### 想换模型怎么办
+
+**只改接口地址、API Key、模型名这三项，点「测试并检测能力」，然后保存。** 剩下的不用管：
+
+| 各家不一样的坑 | 谁来解决 |
+|---|---|
+| 关思考的字段名不同（`thinking.type` / `enable_thinking` / `chat_template_kwargs` / `reasoning_effort`） | 测试时依次试四种写法，用「思考 token 真的归零」判定哪种有效 |
+| 有的网关收下字段却照样思考（静默失败） | 同上，判定标准是 token 数，不是「请求有没有报错」 |
+| 有些模型根本关不掉（Kimi K3、Gemini Pro 等） | 标记为强制思考，并提示你换非推理版本 |
+| 单次输出上限从 1K 到 64K 不等，发大了直接 400 | 探测时二分降档，记住实际能用的额度 |
+| 上下文 8K 到 1M，决定一块转写稿切多大 | 按上下文减去输出额度反推分块，太小时自动重切 |
+| 新模型只认 `max_completion_tokens`、不收 `temperature` | 从报错里学，一次之后不再犯 |
+
+探测结果落在 `data/model_profiles.json`（按 `接口地址 + 模型名` 分开记，同一个模型名在不同网关是两份能力）。**没点测试也没关系**：保存后会自动在后台探一次，运行期遇到额度/字段/上下文报错还会继续修正，只是第一次可能慢一点。
+
+只有在探测判断错了、或你想给某个模型强制开思考时，才需要动 `settings.json` 里的 `llm.overrides`（手填值优先级最高）。
+
 ### 2. 确认音源
 
 - **线上会议**（腾讯会议 / 飞书 / Zoom）：麦克风和系统声音**都要开**。
@@ -152,6 +169,7 @@ data/
 ├── reports/日报_2026-11-19.md
 ├── reports/会议_20261119_1430_周会.md
 ├── meetings/*.json               ← 每场会议的结构化数据（逐句原文 + 引擎/提示）
+├── model_profiles.json           ← 模型能力档案（探测出的上下文 / 输出上限 / 思考写法）
 ├── logs/                         ← 崩溃日志
 └── settings.json                 ← 配置（含 API Key，已被 .gitignore 排除）
 ```
@@ -182,6 +200,8 @@ meeting-mate/
 │   ├── asr.py              识别引擎（sherpa-onnx）+ 退出排空队列
 │   ├── model_fetch.py      模型下载与精简（多镜像 + 断点续传）
 │   ├── llm.py              大模型调用与 prompt（风控拒绝识别 + 重试）
+│   ├── model_profile.py    模型能力档案（换模型自动适配：额度 / 上下文 / 思考方言）
+│   ├── probe.py            连接测试探测（输出上限 / 思考写法 / 模型列表）
 │   ├── minutes.py          无大模型时的本地纪要整理（抽出式）
 │   ├── store.py            按天存储、报告与会议结构化数据
 │   ├── assistant.py        业务编排（任务串行、日报、纪要）
@@ -201,7 +221,7 @@ meeting-mate/
 
 ```bash
 .venv\Scripts\pip install pytest ruff
-.venv\Scripts\python -m pytest tests -q      # 45 项，约 1 秒
+.venv\Scripts\python -m pytest tests -q      # 121 项，约 2 秒
 .venv\Scripts\python -m ruff check app main.py tests
 ```
 
@@ -256,6 +276,20 @@ CI（GitHub Actions）在每次 push 时跑 lint + 测试 + 导入冒烟，配�
 ---
 
 ## 更新日志
+
+### v1.2.7
+**换模型不用再手改参数**：新增模型能力档案（`app/model_profile.py`）+ 连接测试探测（`app/probe.py`）。
+
+- 「测试连接」升级为「测试并检测能力」：一次探测出上下文、输出上限、`max_tokens` 字段方言、
+  关思考的写法，并写进 `data/model_profiles.json`；界面直接显示「上下文 32K · 输出上限 8K ·
+  思考已关（chat_template_kwargs）」
+- 判定「思考已关」看的是 `reasoning_tokens` 是否归零，不是「字段有没有报错」——有些网关
+  （实测本地的 `local_llm` 就是这样）收下 `thinking.type` / `enable_thinking` 后照样思考
+- 保存设置换了模型/地址时，后台自动探一次，不阻塞保存；运行期遇到额度超限、字段被拒、
+  `temperature` 不收、上下文装不下，都会写回档案，下次不再犯
+- 分块大小不再写死 9000 字：按 `上下文 − 输出额度` 反推（8K 模型约 2900 字，128K 模型 16000 字封顶）
+- 首次请求的 `max_tokens` 不再写死 1200/2600/3000：按输出上限的 55% 起，少一轮「触顶→加额→重试」
+- 设置里可用 `llm.overrides` 手填覆盖探测结果（优先级最高）
 
 ### v1.2.1
 "录音正常、却一句话都不识别"的两个根因（都有复现用例）：

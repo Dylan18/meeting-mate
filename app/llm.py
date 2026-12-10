@@ -5,6 +5,9 @@
 - `finish_reason == "length"`：命中输出上限时自动加预算重试一次，仍截断就在正文前标注，
   而不是安静地少一段结论
 - 429 / 5xx / 连接错误：指数退避重试；长稿分段提炼改成 3 路并发，省 60% 等待时间
+
+换模型相关的参数（思考开关的字段名、输出上限、上下文长度、要不要传 temperature）
+全部由 `model_profile` 提供，本模块不写死任何一家的写法。
 """
 from __future__ import annotations
 
@@ -17,6 +20,7 @@ from datetime import datetime
 
 import requests
 
+from . import model_profile
 from .config import config
 from .log import log_exc
 
@@ -38,20 +42,10 @@ SYSTEM_MEETING = (
     "4) 只输出 Markdown 正文，不要加代码块围栏，不要解释你在做什么。"
 )
 
-CHUNK_CHARS = 9000
+CHUNK_CHARS = 9000          # 没有能力档案时的兜底分块大小（真实值由 model_profile 推）
 _REDUCE_WORKERS = 3
-_MAX_TOKENS_CAP = 8000
 # 输出触顶最多补几次额度（推理模型可能连续几档都被思考吃光）
 _TOKENS_BUMPS = 3
-# 已经确认不支持 enable_thinking 的模型名（第一次被拒后就别再加这个字段）
-_NO_THINKING: set[str] = set()
-# 服务端报过 "max_tokens 太大" 的模型，记住它实际能接受的上限
-# （换模型是常事：glm-4-flash 这类上限只有 4K，直接发 8000 会被 400 打回）
-_MODEL_OUTPUT_CAP: dict[str, int] = {}
-
-
-def _output_cap(model: str) -> int:
-    return min(_MAX_TOKENS_CAP, _MODEL_OUTPUT_CAP.get(model, _MAX_TOKENS_CAP))
 _RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 # 内容风控是概率性的：同一段文本重复请求，实测约 1/3 会被拒。所以这类
 # "拒绝"要当临时故障重试，绝不能当成模型回答写进纪要。
@@ -88,14 +82,17 @@ def llm_ready(cfg: dict | None = None) -> bool:
     return bool(cfg.get("api_key") and cfg.get("base_url") and cfg.get("model"))
 
 
-def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
+def chat(messages: list[dict], max_tokens: int | None = None, temperature: float = 0.3,
          cfg: dict | None = None) -> str:
+    """max_tokens 不传就按能力档案给一个合适的起点，别再写死 1200 / 2600。"""
     c = _cfg(cfg)
-    budget = max_tokens
+    prof = model_profile.resolve(c)
+    budget = int(max_tokens) if max_tokens else model_profile.initial_budget(prof)
+    budget = max(256, min(int(prof["max_output"]), budget))
     bumps = 0
     refused = 0
     while True:
-        content, finish, usage = _request(c, messages, budget, temperature)
+        content, finish, usage = _request(c, prof, messages, budget, temperature)
         if is_refusal(content):
             refused += 1
             if refused <= _REFUSAL_RETRY:
@@ -104,7 +101,8 @@ def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
                 continue
             raise LLMRefused(content.strip()[:160] or "请求被服务端拒绝")
         if finish == "length":
-            cap = _output_cap(c.get("model") or "")
+            # 额度在学习过程中可能被下调，每轮都重新读一次上限
+            cap = int(prof["max_output"])
             if bumps < _TOKENS_BUMPS and budget < cap:
                 # 推理模型（本地 local_llm 就是）把「思考」也算进 max_tokens：
                 # 额度不够时它会闷头想完整整一档，正文一个字都不剩。所以补额度不能
@@ -114,7 +112,7 @@ def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
                 budget = min(cap, max(int(budget * 1.8), budget + think + 700))
                 bumps += 1
                 log_exc("llm.chat 输出触顶，加大额度重试",
-                        f"{max_tokens} → {budget}（本次思考 {think} tokens）", level=30)
+                        f"{budget}（本次思考 {think} tokens）", level=30)
                 continue
             if not content.strip():
                 # 只带回一句警告的空正文，比报错更糟：调用方会当成成功，写出一份空日报
@@ -128,7 +126,7 @@ def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
         return _clean(content)
 
 
-def _request(c: dict, messages: list[dict], max_tokens: int,
+def _request(c: dict, prof: dict, messages: list[dict], max_tokens: int,
              temperature: float) -> tuple[str, str, dict]:
     base = (c.get("base_url") or "").rstrip("/")
     if not base:
@@ -136,19 +134,24 @@ def _request(c: dict, messages: list[dict], max_tokens: int,
     if not c.get("api_key"):
         raise LLMError("未配置 API Key")
     url = base + "/chat/completions" if not base.endswith("/chat/completions") else base
-    payload = {
-        "model": c.get("model") or "deepseek-chat",
+    model = c.get("model") or "deepseek-chat"
+    field = prof.get("max_tokens_field") or "max_tokens"
+    payload: dict = {
+        "model": model,
         "messages": messages,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
+        field: max_tokens,
         "stream": False,
     }
-    model = payload["model"]
-    if model not in _NO_THINKING:
+    if prof.get("temperature", True):
+        # gpt-5 / o 系列只接受默认 temperature，传了就是 400
+        payload["temperature"] = temperature
+    th = prof.get("thinking") or {}
+    if th.get("mode") == "off" and th.get("dialect") not in (None, "none"):
         # 整理日报/纪要是"改写"不是"解题"，思考过程对这个任务几乎没有价值，
-        # 但推理模型会把它算进 max_tokens：一整天 20K 字的输入能让它想满 8000
-        # 额度，正文一个字都不剩。关掉思考是最直接的解法。
-        payload["chat_template_kwargs"] = {"enable_thinking": False}
+        # 但推理模型会把它算进 max_tokens：一整天 20K 字的输入能让它想满额度，
+        # 正文一个字都不剩。字段名按档案里的方言来，别自己猜。
+        payload.update(model_profile.dialect_patch(th["dialect"]))
+
     timeout = int(c.get("timeout", 180))
     last: Exception | None = None
     for attempt in range(3):
@@ -171,29 +174,57 @@ def _request(c: dict, messages: list[dict], max_tokens: int,
                 return _parse(r)
             body = (r.text or "")[:400]
             low = body.lower()
-            # 换模型最常见的两种拒绝：额度超过它的输出上限、不认扩展字段。
-            # 两种都先自救（砍额度 / 去掉字段）再重发，别让用户看到一串报错。
-            # 顺序不能反：额度超限的报文里也有 "max_tokens"，先判它，否则会把
-            # 一次额度问题误记成"这个服务端不支持 enable_thinking"，以后白白不关思考。
-            if r.status_code in (400, 422) and any(
-                    k in low for k in ("max_tokens", "max_completion_tokens", "too large", "上限")):
-                cap = _MODEL_OUTPUT_CAP.get(model, _MAX_TOKENS_CAP)
+            # 换模型最常见的几种拒绝，先按报错纠正档案再重发，别让用户看到一串报错。
+            # 顺序很重要：额度超限的报文里也带 "max_tokens"，先判它，否则会把一次
+            # 额度问题误记成"这个服务端不支持开关注思的字段"，以后白白不关思考。
+            if r.status_code in (400, 422) and _is_cap_error(low):
+                cap = int(prof["max_output"])
                 clamped = max(1024, min(cap // 2, 4096))
-                if payload["max_tokens"] > clamped:
-                    _MODEL_OUTPUT_CAP[model] = clamped
+                if payload.get(field, 0) > clamped:
+                    prof["max_output"] = clamped
+                    model_profile.remember(c.get("base_url"), model, max_output=clamped,
+                                           source="learned")
                     log_exc("llm 报额度超限，按服务端能力下调",
-                            f"{model}：{payload['max_tokens']} → {clamped}（{body[:80]}）", level=30)
-                    payload["max_tokens"] = clamped
+                            f"{model}：{payload.get(field)} → {clamped}（{body[:80]}）", level=30)
+                    payload[field] = clamped
                     last = LLMError(f"接口返回 {r.status_code}")
                     continue
+            # OpenAI 新模型只认 max_completion_tokens
+            if (r.status_code in (400, 422) and field == "max_tokens"
+                    and "max_completion_tokens" in low
+                    and any(k in low for k in ("not supported", "unsupported", "use 'max"))):
+                field = "max_completion_tokens"
+                prof["max_tokens_field"] = field
+                model_profile.remember(c.get("base_url"), model, max_tokens_field=field,
+                                       source="learned")
+                payload[field] = payload.pop("max_tokens", max_tokens)
+                last = LLMError(f"接口返回 {r.status_code}")
+                continue
+            if r.status_code in (400, 422) and "temperature" in low and "temperature" in payload:
+                prof["temperature"] = False
+                model_profile.remember(c.get("base_url"), model, temperature=False,
+                                       source="learned")
+                payload.pop("temperature", None)
+                log_exc("llm 该模型只接受默认 temperature，已不再传", f"{model}：{body[:80]}", level=20)
+                last = LLMError(f"接口返回 {r.status_code}")
+                continue
             # 401/403/429 是鉴权与限流，跟字段无关，不去猜；
             # 上下文超长也不该怪字段（去掉字段这一块照样装不下），交给上层拆块
-            if ("chat_template_kwargs" in payload and r.status_code not in (401, 403, 429)
+            has_think_field = any(k in payload for k in
+                                  ("chat_template_kwargs", "thinking", "enable_thinking",
+                                   "reasoning_effort"))
+            if (has_think_field and r.status_code not in (401, 403, 429)
                     and not _CONTEXT_PAT.search(body)):
-                _NO_THINKING.add(model)
-                payload.pop("chat_template_kwargs", None)
-                log_exc("llm 服务端不支持 enable_thinking，已自动退回默认",
-                        f"{model}：{r.status_code} {body[:120]}", level=20)
+                d = (prof.get("thinking") or {}).get("dialect")
+                prof["thinking"] = {"mode": "none", "dialect": "none"}
+                model_profile.remember(c.get("base_url"), model,
+                                       thinking={"mode": "none", "dialect": "none"},
+                                       source="learned")
+                for k in ("chat_template_kwargs", "thinking", "enable_thinking",
+                          "reasoning_effort"):
+                    payload.pop(k, None)
+                log_exc("llm 服务端不认关思考的字段，已自动退回默认",
+                        f"{model}（{d}）：{r.status_code} {body[:120]}", level=20)
                 last = LLMError(f"接口返回 {r.status_code}")
                 continue
             if r.status_code in _RETRY_STATUS and attempt < 2:
@@ -203,6 +234,13 @@ def _request(c: dict, messages: list[dict], max_tokens: int,
         # 指数退避：1s → 3s
         time.sleep(1.5 ** attempt)
     raise last or LLMError("请求失败")
+
+
+def _is_cap_error(low: str) -> bool:
+    """是不是「max_tokens 给太大」。注意不能把上下文超长也算进来。"""
+    if _CONTEXT_PAT.search(low):
+        return False
+    return any(k in low for k in ("max_tokens", "max_completion_tokens", "too large", "上限"))
 
 
 def _parse(r) -> tuple[str, str, dict]:
@@ -285,15 +323,21 @@ def _reduce(chunks: list[str], style_hint: str, cfg: dict | None = None,
                      f"{label} 段，请提炼要点，保留具体名称、数字、结论与待办。不要写前言。"},
                     {"role": "user", "content": chunk},
                 ],
-                max_tokens=1200,
                 temperature=0.2,
                 cfg=cfg,
             )
         except LLMError as e:
-            # 换小上下文的模型（比如 Kimi 8k）时，CHUNK_CHARS=9000 这一块可能装不下。
-            # 报错就说明不是「换模型不行」，而是块太大：对半切开重来。
+            # 换小上下文的模型（比如 Kimi 8k）时，分块可能装不下。报错就说明不是
+            # 「换模型不行」，而是块太大：记下这次装不下的长度，下次一开始就切小，
+            # 然后对半切开重来，不用用户去改配置。
             if len(chunk) <= 800 or not _CONTEXT_PAT.search(str(e)):
                 raise
+            c = _cfg(cfg)
+            est = max(4096, int(len(chunk) * 0.9))
+            prof_now = model_profile.resolve(c)
+            if est < int(prof_now["context_window"]):
+                model_profile.remember(c.get("base_url"), c.get("model"),
+                                       context_window=est, source="learned")
             log_exc("llm 上下文装不下这一块，对半切分重试",
                     f"{label}：{len(chunk)} 字 → 2 块（{str(e)[:100]}）", level=30)
             halves = _split_half(chunk)
@@ -335,7 +379,8 @@ def summarize_day(segments_text: str, day_label: str, meeting_titles: list[str] 
             except Exception as e:
                 log_exc("llm.progress 回调异常", e)
 
-    chunks = _chunk(segments_text) if segments_text.strip() else []
+    prof = model_profile.resolve(cfg)
+    chunks = _chunk(segments_text, model_profile.chunk_chars(prof)) if segments_text.strip() else []
     if len(chunks) > 1:
         _p(f"内容较长，分 {len(chunks)} 段提炼…")
         merged = _reduce(chunks, "（这些是同一份转写稿不同部分的分段要点，请合并去重后再整体归纳）",
@@ -387,7 +432,7 @@ def summarize_day(segments_text: str, day_label: str, meeting_titles: list[str] 
 """
     _p("正在生成日报…")
     return chat([{"role": "system", "content": SYSTEM_DAILY}, {"role": "user", "content": user}],
-                max_tokens=2600, temperature=0.3, cfg=cfg)
+                temperature=0.3, cfg=cfg)
 
 
 # ------------------------------------------------------------------ 会议
@@ -404,7 +449,8 @@ def summarize_meeting(transcript: str, start: datetime, end: datetime,
             except Exception as e:
                 log_exc("llm.progress 回调异常", e)
 
-    chunks = _chunk(transcript)
+    prof = model_profile.resolve(cfg)
+    chunks = _chunk(transcript, model_profile.chunk_chars(prof))
     if len(chunks) > 1:
         _p(f"内容较长，分 {len(chunks)} 段提炼…")
         merged = _reduce(chunks, "（这些是同一场会议不同部分的分段要点，请合并去重，注意保持时间顺序与逻辑关系）",
@@ -445,13 +491,19 @@ def summarize_meeting(transcript: str, start: datetime, end: datetime,
 """
     _p("正在生成会议纪要…")
     return chat([{"role": "system", "content": SYSTEM_MEETING}, {"role": "user", "content": user}],
-                max_tokens=3000, temperature=0.25, cfg=cfg)
+                temperature=0.25, cfg=cfg)
 
 
 def test_connection(cfg: dict | None = None) -> str:
-    """测试指定配置（不落盘）。"""
-    return chat([{"role": "user", "content": "回复两个字：可用"}],
-                max_tokens=20, temperature=0.0, cfg=cfg)
+    """只验证能不能通（不落盘、不改档案）。
+
+    不走 `chat()`：它会把「200 + 空正文」当失败，而推理模型在小额度下很可能
+    把 64 个 token 全用在思考上，这里只想知道「这个地址和 Key 通不通」。
+    """
+    c = _cfg(cfg)
+    prof = model_profile.resolve(c)
+    content, _, _ = _request(c, prof, [{"role": "user", "content": "回复两个字：可用"}], 64, 0.0)
+    return content.strip() or "（有响应，但正文为空）"
 
 
 # ------------------------------------------------------------------ 无 LLM 降级

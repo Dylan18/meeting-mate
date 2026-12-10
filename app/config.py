@@ -37,6 +37,9 @@ DEFAULTS: dict[str, Any] = {
         "api_key": "",
         "model": "deepseek-chat",
         "timeout": 180,
+        # 留空 = 全部由能力档案（探测/学习/预置）决定；填了就压过它们。
+        # 只有在探测判断错了、或某个模型想强制开思考时才需要动这里。
+        "overrides": {},
     },
     # 自动化
     "daily_report_time": "18:30",
