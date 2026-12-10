@@ -137,6 +137,23 @@
           <input type="text" id="inModel" placeholder="deepseek-chat" autocomplete="off" list="modelList">
           <datalist id="modelList"></datalist>
         </div>
+        <div class="field">
+          <label>思考</label>
+          <label class="check"><input type="checkbox" id="cbThink"><span>让模型先思考再输出</span></label>
+          <p class="hint" id="thinkHint">日报/纪要是改写任务，一般建议关闭，省时间也省额度。</p>
+        </div>
+        <div class="field">
+          <label>推理强度</label>
+          <select id="selEffort">
+            <option value="">自动（模型默认）</option>
+            <option value="minimal">最小</option>
+            <option value="low">低</option>
+            <option value="medium">中</option>
+            <option value="high">高</option>
+            <option value="max">极高</option>
+          </select>
+          <p class="hint" id="effortHint"></p>
+        </div>
         <p class="hint" id="llmProfile"></p>
         <div class="test-row">
           <button class="btn mini" id="btnTest">测试并检测能力</button>

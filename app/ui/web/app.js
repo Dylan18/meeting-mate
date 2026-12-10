@@ -304,12 +304,62 @@
       $("testMsg").textContent = "";
       $("llmProfile").textContent = s.llm_profile ? "当前生效：" + s.llm_profile : "";
       $("modelList").innerHTML = "";
+      applyLlmCap(s.llm_cap);
 
       openSheet("sheetSettings");
     } catch (e) {
       report("openSettings: " + (e && e.message));
       toast("打开设置失败：" + (e && e.message), "err");
     }
+  }
+
+  // 思考 / 推理强度两个控件按模型能力开关：能关才能关，能分级才能选档。
+  // 用户不需要知道背后是 thinking.type 还是 chat_template_kwargs。
+  let llmCap = {};
+
+  function syncEffort() {
+    const c = llmCap;
+    const cb = $("cbThink");
+    const sel = $("selEffort");
+    const eh = $("effortHint");
+    if (!cb || !sel || !eh) return;
+    const usable = !cb.disabled && cb.checked && !!c.effort_supported;
+    sel.disabled = !usable;
+    if (!c.effort_supported) {
+      eh.textContent = "该模型只支持「开 / 关」，不支持强度分级。";
+    } else if (!cb.checked) {
+      eh.textContent = "打开思考后才能选强度。";
+    } else {
+      eh.textContent = "档位越高越费额度、越慢。";
+    }
+    eh.style.color = "#7A8494";
+  }
+
+  function applyLlmCap(cap) {
+    llmCap = cap || {};
+    const c = llmCap;
+    const mode = c.thinking || "none";
+    const dialect = c.dialect || "none";
+    const cb = $("cbThink");
+    const sel = $("selEffort");
+    const th = $("thinkHint");
+    if (!cb || !sel || !th) return;
+    const controllable = dialect !== "none" && mode !== "forced";
+    cb.checked = mode === "on" || mode === "forced";
+    cb.disabled = !controllable;
+    sel.value = c.effort || "";
+
+    if (mode === "forced") {
+      th.textContent = "该模型强制思考，关不掉。日报/纪要会被思考占用额度，建议改用非推理版本。";
+      th.style.color = "#E5484D";
+    } else if (dialect === "none") {
+      th.textContent = "该模型没有思考开关（本来就不思考，或服务商不提供开关）。";
+      th.style.color = "#7A8494";
+    } else {
+      th.textContent = "日报/纪要是改写任务，一般建议关闭，省时间也省额度。";
+      th.style.color = "#7A8494";
+    }
+    syncEffort();
   }
 
   async function saveSettings() {
@@ -337,6 +387,11 @@
         base_url: $("inBase").value.trim(),
         api_key: $("inKey").value.trim(),
         model: $("inModel").value.trim(),
+        // 只存语义：开/关 + 强度档位。翻译成各家字段是后端的事。
+        overrides: {
+          thinking: $("cbThink").checked ? "on" : "off",
+          effort: $("selEffort").value || null,
+        },
       },
     };
     try {
@@ -378,6 +433,7 @@
       msg.style.color = r.ok ? "#12A150" : "#E5484D";
       if (r.ok && r.profile) {
         $("llmProfile").textContent = "当前生效：" + (r.msg || "").replace(/^连接成功 · /, "");
+        applyLlmCap(r.llm_cap);
       }
     } catch (e) {
       msg.textContent = "测试失败";
@@ -669,6 +725,8 @@
 
     $("btnSave").addEventListener("click", saveSettings);
     $("btnTest").addEventListener("click", testLLM);
+    // 关掉思考后强度档位立刻置灰，避免「选了中却没生效」的错觉
+    $("cbThink").addEventListener("change", syncEffort);
     $("btnEye").addEventListener("click", () => {
       const k = $("inKey");
       const hidden = k.type === "password";

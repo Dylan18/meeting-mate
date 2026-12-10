@@ -37,6 +37,8 @@ DEFAULTS: dict[str, Any] = {
     "max_output": 8192,
     "max_tokens_field": "max_tokens",
     "thinking": {"mode": "off", "dialect": "chat_template_kwargs"},
+    # 推理强度：只有 reasoning_effort 这一族方言支持分级，其余只能开/关
+    "effort": None,
     # gpt-5 / o 系列只接受默认 temperature，传 0.3 直接 400
     "temperature": True,
     "source": "default",
@@ -51,6 +53,12 @@ _PROMPT_RESERVE = 600
 
 # 关思考的四种方言。顺序即探测顺序：覆盖面最广的 thinking.type 先试。
 DIALECTS = ("thinking_type", "enable_thinking", "chat_template_kwargs", "reasoning_effort")
+
+# 推理强度档位（语义值，落盘与发给服务商的都是这一套；界面显示中文）
+# 只有 reasoning_effort 方言认得分级，其余方言只能开/关，见 supports_effort()
+EFFORTS = ("minimal", "low", "medium", "high", "max")
+EFFORT_LABELS = {"minimal": "最小", "low": "低", "medium": "中",
+                 "high": "高", "max": "极高"}
 
 # 预置表：按模型名（去掉 org 前缀、转小写）匹配，命中即用，不再往后找。
 # 命中不了就走 DEFAULTS —— 也算可用，只是第一次可能要重试一次。
@@ -215,8 +223,12 @@ def resolve(cfg: dict | None = None, model: str | None = None) -> dict[str, Any]
         prof["max_output"] = int(ov["max_output_tokens"])
         prof["source"] = "user"
     want = ov.get("thinking")
-    if want in ("off", "none", "forced"):
+    if want in ("off", "none", "on", "forced"):
         prof["thinking"] = {**prof["thinking"], "mode": want}
+        prof["source"] = "user"
+    # 强度也是手填优先。只在「开着思考」时有意义，所以不单独改 mode。
+    if ov.get("effort") in EFFORTS:
+        prof["effort"] = ov["effort"]
         prof["source"] = "user"
 
     prof["context_window"] = max(2048, int(prof.get("context_window") or 8192))
@@ -227,6 +239,8 @@ def resolve(cfg: dict | None = None, model: str | None = None) -> dict[str, Any]
         "dialect": th.get("dialect") if th.get("dialect") in DIALECTS else "none",
     }
     prof["temperature"] = bool(prof.get("temperature", True))
+    if prof.get("effort") not in EFFORTS:
+        prof["effort"] = None
     with _lock:
         _resolved[ck] = prof
     return dict(prof)
@@ -267,6 +281,9 @@ def describe(prof: dict[str, Any]) -> str:
                  "reasoning_effort": "已关（reasoning_effort）"}.get(th.get("dialect"), "已关")
     elif mode == "forced":
         think = "该模型强制思考，无法关闭"
+    elif mode == "on":
+        eff = prof.get("effort")
+        think = (f"已开（强度 {EFFORT_LABELS.get(eff, eff)}）" if eff else "已开")
     else:
         think = "无需关闭"
     src = {"user": "手填", "probe": "探测", "learned": "学习中修正",
@@ -295,3 +312,32 @@ def dialect_patch(dialect: str) -> dict[str, Any]:
         "chat_template_kwargs": {"chat_template_kwargs": {"enable_thinking": False}},
         "reasoning_effort": {"reasoning_effort": "none"},
     }.get(dialect) or {}
+
+
+def thinking_patch(prof: dict[str, Any]) -> dict[str, Any]:
+    """把「思考 开/关 + 强度」翻译成真正发出去的字段。
+
+    界面上只给用户两个控件（开关、强度档位），这里负责按方言落成具体字段：
+    能关掉的用各自的关法；要开就用各自的开法；只有 reasoning_effort 这一族
+    支持用档位描述强度，其余方言（thinking.type / enable_thinking /
+    chat_template_kwargs）只能表达「开」或「关」，多给一个档位反而会被拒。
+    """
+    th = prof.get("thinking") or {}
+    mode = th.get("mode") or "none"
+    dialect = th.get("dialect") or "none"
+    if dialect == "none" or mode == "none":
+        return {}
+    if mode == "off":
+        return dialect_patch(dialect)
+    if dialect == "reasoning_effort":
+        return {"reasoning_effort": prof.get("effort") or "medium"}
+    return {
+        "thinking_type": {"thinking": {"type": "enabled"}},
+        "enable_thinking": {"enable_thinking": True},
+        "chat_template_kwargs": {"chat_template_kwargs": {"enable_thinking": True}},
+    }.get(dialect) or {}
+
+
+def supports_effort(prof: dict[str, Any]) -> bool:
+    """强度分级只有 reasoning_effort 方言认，其余只有开/关。"""
+    return ((prof.get("thinking") or {}).get("dialect") == "reasoning_effort")

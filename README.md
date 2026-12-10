@@ -126,7 +126,15 @@ python -m venv .venv
 
 探测结果落在 `data/model_profiles.json`（按 `接口地址 + 模型名` 分开记，同一个模型名在不同网关是两份能力）。**没点测试也没关系**：保存后会自动在后台探一次，运行期遇到额度/字段/上下文报错还会继续修正，只是第一次可能慢一点。
 
-只有在探测判断错了、或你想给某个模型强制开思考时，才需要动 `settings.json` 里的 `llm.overrides`（手填值优先级最高）。
+设置里的**「思考」开关**和**「推理强度」**就是这套档案的出口：你只表达「开还是关、想得多深」，具体发哪个字段由档案决定。模型只支持开关不分档时，强度那栏会置灰并说明原因；强制思考的模型（Kimi K3、Gemini Pro 等）开关会锁住并标红提示。
+
+只有在探测判断错了、或你想给某个模型强制开思考时，才需要动 `settings.json` 里的 `llm.overrides`（手填值优先级最高）：
+
+```json
+"llm": { "overrides": { "thinking": "on", "effort": "high", "max_output_tokens": 8192 } }
+```
+
+`thinking` 取 `off` / `on` / `none`（不干涉），`effort` 取 `minimal` / `low` / `medium` / `high` / `max`。
 
 ### 2. 确认音源
 
@@ -276,6 +284,13 @@ CI（GitHub Actions）在每次 push 时跑 lint + 测试 + 导入冒烟，配�
 ---
 
 ## 更新日志
+
+### v1.2.8
+
+- 设置里新增**「思考」开关**与**「推理强度」**下拉（自动 / 最小 / 低 / 中 / 高 / 极高），换模型不用再改 JSON
+- 只管语义、不管方言：`thinking_patch()` 按档案把「开/关 + 档位」翻译成 `thinking.type` / `enable_thinking` / `chat_template_kwargs` / `reasoning_effort`
+- 强度分级只在 `reasoning_effort` 一族可用，其余模型自动置灰并说明原因；强制思考的模型把开关锁死并标红
+- 保存设置后立即失效能力缓存，不需要重启就能生效
 
 ### v1.2.7
 **换模型不用再手改参数**：新增模型能力档案（`app/model_profile.py`）+ 连接测试探测（`app/probe.py`）。

@@ -130,3 +130,59 @@ def test_describe_mentions_effective_thinking():
     assert "上下文" in text and "输出上限" in text
     forced = mp.resolve({"base_url": "https://api.deepseek.com/v1", "model": "deepseek-reasoner"})
     assert "无法关闭" in mp.describe(forced)
+
+
+# ---------------------------------------------------------------- 思考 开/关 + 强度
+def test_user_can_switch_thinking_on():
+    """界面上把「思考」打开，档案要真的变成 on，而不是只覆盖 dialect。"""
+    p = mp.resolve({"base_url": BASE, "model": "local_llm",
+                    "overrides": {"thinking": "on"}})
+    assert p["thinking"]["mode"] == "on"
+    assert p["thinking"]["dialect"] == "chat_template_kwargs"
+    assert p["source"] == "user"
+    assert mp.thinking_patch(p) == {"chat_template_kwargs": {"enable_thinking": True}}
+
+
+def test_user_effort_only_accepted_on_reasoning_effort_dialect():
+    """强度分级只有 reasoning_effort 一族认，别的方言给档位会被拒。"""
+    gpt = mp.resolve({"base_url": "https://api.openai.com/v1", "model": "gpt-5",
+                      "overrides": {"thinking": "on", "effort": "high"}})
+    assert mp.supports_effort(gpt)
+    assert mp.thinking_patch(gpt) == {"reasoning_effort": "high"}
+
+    local = mp.resolve({"base_url": BASE, "model": "local_llm",
+                        "overrides": {"thinking": "on", "effort": "high"}})
+    assert not mp.supports_effort(local)
+    # 不认强度的方言，打开思考就只发「开」，不能塞档位进去
+    assert mp.thinking_patch(local) == {"chat_template_kwargs": {"enable_thinking": True}}
+
+
+def test_effort_without_value_falls_back_to_medium():
+    p = mp.resolve({"base_url": "https://api.openai.com/v1", "model": "gpt-5",
+                    "overrides": {"thinking": "on"}})
+    assert mp.thinking_patch(p) == {"reasoning_effort": "medium"}
+
+
+def test_bogus_effort_is_dropped():
+    p = mp.resolve({"base_url": "https://api.openai.com/v1", "model": "gpt-5",
+                    "overrides": {"thinking": "on", "effort": "超高"}})
+    assert p["effort"] is None
+
+
+def test_thinking_off_ignores_effort():
+    p = mp.resolve({"base_url": "https://api.openai.com/v1", "model": "gpt-5",
+                    "overrides": {"thinking": "none"}})
+    assert mp.thinking_patch(p) == {}
+
+
+def test_forced_model_cannot_be_switched_on_at_ui_level():
+    """强制思考的模型，describe 要能让人看懂为什么开关点不动。"""
+    p = mp.resolve({"base_url": "https://api.deepseek.com/v1", "model": "deepseek-reasoner"})
+    assert p["thinking"]["mode"] == "forced"
+    assert "无法关闭" in mp.describe(p)
+
+
+def test_describe_shows_effort_label():
+    p = mp.resolve({"base_url": "https://api.openai.com/v1", "model": "gpt-5",
+                    "overrides": {"thinking": "on", "effort": "low"}})
+    assert "强度 低" in mp.describe(p)

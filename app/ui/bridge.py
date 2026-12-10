@@ -223,6 +223,27 @@ class Bridge:
             # 当前生效的能力档案（可能来自探测 / 预置 / 手填），设置面板里给用户看
             "llm_profile": (model_profile.describe(model_profile.resolve())
                             if config.llm_ready() else ""),
+            # 给「思考 / 推理强度」两个控件用：界面按这个决定能不能点
+            "llm_cap": self.llm_cap(),
+        }
+
+    def llm_cap(self) -> dict:
+        """把能力档案翻译成界面能用的几个布尔量。
+
+        界面只关心三件事：思考能不能关、能不能开、强度能不能分级。
+        """
+        if not config.llm_ready():
+            return {"thinking": "none", "dialect": "none", "effort": None,
+                    "effort_supported": False, "forced": False}
+        prof = model_profile.resolve()
+        th = prof.get("thinking") or {}
+        mode = th.get("mode") or "none"
+        return {
+            "thinking": mode,
+            "dialect": th.get("dialect") or "none",
+            "effort": prof.get("effort"),
+            "effort_supported": model_profile.supports_effort(prof),
+            "forced": mode == "forced",
         }
 
     def save_settings(self, patch: dict) -> dict:
@@ -243,6 +264,9 @@ class Bridge:
         before = {k: config.get(k) for k in _RESTART_KEYS}
         llm_before = config.llm
         config.update(clean)
+        if "llm" in clean:
+            # 手填的 overrides 改了，合并结果立刻过期，不清缓存就要等重启才生效
+            model_profile.reset_cache()
 
         if self._window is not None:
             try:
@@ -319,7 +343,15 @@ class Bridge:
         }
         try:
             prof, summary = probe.detect(merged)
-            return {"ok": True, "msg": "连接成功 · " + summary, "profile": prof}
+            th = prof.get("thinking") or {}
+            return {"ok": True, "msg": "连接成功 · " + summary, "profile": prof,
+                    "llm_cap": {
+                        "thinking": th.get("mode") or "none",
+                        "dialect": th.get("dialect") or "none",
+                        "effort": prof.get("effort"),
+                        "effort_supported": model_profile.supports_effort(prof),
+                        "forced": th.get("mode") == "forced",
+                    }}
         except Exception as e:
             return {"ok": False, "msg": str(e)[:200]}
 

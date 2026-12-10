@@ -146,11 +146,11 @@ def _request(c: dict, prof: dict, messages: list[dict], max_tokens: int,
         # gpt-5 / o 系列只接受默认 temperature，传了就是 400
         payload["temperature"] = temperature
     th = prof.get("thinking") or {}
-    if th.get("mode") == "off" and th.get("dialect") not in (None, "none"):
+    if th.get("dialect") not in (None, "none") and th.get("mode") not in (None, "none"):
         # 整理日报/纪要是"改写"不是"解题"，思考过程对这个任务几乎没有价值，
         # 但推理模型会把它算进 max_tokens：一整天 20K 字的输入能让它想满额度，
-        # 正文一个字都不剩。字段名按档案里的方言来，别自己猜。
-        payload.update(model_profile.dialect_patch(th["dialect"]))
+        # 正文一个字都不剩。开/关与强度由档案翻译成该家认的字段，别自己猜。
+        payload.update(model_profile.thinking_patch(prof))
 
     timeout = int(c.get("timeout", 180))
     last: Exception | None = None
