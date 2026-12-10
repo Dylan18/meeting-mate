@@ -274,7 +274,11 @@ main {
 
 .field { display: flex; align-items: center; gap: 10px; margin-top: 9px; }
 .field > label { font-size: 11.5px; color: var(--text2); flex: 0 0 58px; }
-.field input, .field select {
+/* 只作用于「直接当行内控件用」的 input/select。以前写成 .field input，
+   会把 .check 里那个复选框也一起套上输入框的壳子（宽 100%、灰底、圆角），
+   因为 .field input 与 .check input 特异性相同、又写在后面。 */
+.field > input, .field > select, .field .key-row input,
+.field-body > input, .field-body > select {
   flex: 1; height: 31px; padding: 0 9px;
   border: 1px solid #E3E6EB; border-radius: 8px;
   background: #F9FAFB; color: var(--text); font-size: 11.5px;
@@ -291,6 +295,17 @@ main {
 }
 .key-eye:hover { background: #EEF2F7; color: var(--text2); }
 .hint { font-size: 10.5px; color: #A8B0BC; line-height: 1.55; margin: 9px 0 0; }
+
+/* 控件 + 说明文字要竖着排：.field 是横向 flex，直接把 <p class="hint"> 塞进去
+   会被当成同一行的兄弟项，把复选框和输入框挤成一条竖线（v1.2.8 的回归）。 */
+.field.stack { align-items: flex-start; }
+.field.stack > label { padding-top: 9px; }
+.field-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }
+/* 竖向容器里不能再给 flex:1，否则 flex-basis:0 会把高度压掉 */
+.field-body > input, .field-body > select { flex: 0 0 auto; width: 100%; }
+.field-body .check { padding: 0; }
+.field-body .hint { margin: 0; }
+.field.stack .check span { line-height: 1.4; }
 
 .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; }
 .presets button {
