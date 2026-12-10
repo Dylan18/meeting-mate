@@ -48,6 +48,9 @@ DEFAULTS: dict[str, Any] = {
     "auto_listen": True,
     # 界面
     "always_on_top": False,
+    # 界面一片空白（WebView2 渲染进程起不来）时由启动看门狗自动置 True，
+    # 之后每次启动直接带 --no-sandbox，不再白等 15 秒。
+    "webview_no_sandbox": False,
 }
 
 

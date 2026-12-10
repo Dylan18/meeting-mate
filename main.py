@@ -6,7 +6,10 @@ from __future__ import annotations
 
 import ctypes
 import os
+import subprocess
 import sys
+import threading
+import time
 import traceback
 from pathlib import Path
 
@@ -18,6 +21,12 @@ WEB_DIR = ROOT / "app" / "ui" / "web"
 
 WIDTH, HEIGHT = 468, 712
 _DEBUG = "--debug" in sys.argv
+
+# 界面 15 秒还没加载完 → 判定 WebView2 渲染进程被限制（沙箱起不来），
+# 关掉沙箱重启一次。现场表现就是"窗口打开了但一片空白、连标题栏都不画"。
+_NOSANDBOX_ARGS = "--no-sandbox"
+_UI_LOAD_TIMEOUT = 15.0
+_UI_LOADED = threading.Event()
 
 
 def _rotate(path: Path, max_bytes: int = 5 * 1024 * 1024) -> None:
@@ -102,6 +111,11 @@ def main() -> None:
 
     from app.config import config
 
+    if config.get("webview_no_sandbox"):
+        # 上次启动时渲染进程起不来（界面一片空白），记下来了：这次直接关沙箱。
+        # 只放我们自己通过 127.0.0.1 端出来的页面，风险面很小。
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = _NOSANDBOX_ARGS
+
     saved_pos = config.get("window_pos")
     if isinstance(saved_pos, (list, tuple)) and len(saved_pos) == 2:
         try:
@@ -126,6 +140,23 @@ def main() -> None:
         min_size=(WIDTH, HEIGHT),
     )
     bridge.attach_window(window)
+
+    def _on_loaded() -> None:
+        _UI_LOADED.set()
+        try:
+            from app.log import log_exc
+
+            log_exc("界面已加载", "", level=20)
+        except Exception:
+            pass
+
+    try:
+        window.events.loaded += _on_loaded
+    except Exception:
+        pass
+
+    if not os.environ.get("MEETING_MATE_RELAUNCH"):
+        threading.Thread(target=_ui_watchdog, daemon=True).start()
 
     def on_closing() -> bool:
         try:
@@ -160,23 +191,92 @@ def bridge_state_top() -> bool:
 _MUTEX_HANDLE: list = []
 
 
+def _ui_watchdog() -> None:
+    """界面迟迟没加载出来就带 --no-sandbox 重来一次。
+
+    现场症状：窗口出现了，但整屏只有背景色，连 HTML 里的标题栏文字都不渲染；
+    后端日志里页面取到 200，却再没有 style.css / app.js 的请求 —— 说明渲染进程
+    根本没起来（导航卡在未提交状态）。实测同一页面加 --no-sandbox 立刻正常。
+
+    只有在默认沙箱下失败才降级，并记进配置，下次直接走降级路径，不再每次白等 15 秒。
+    """
+    if _UI_LOADED.wait(_UI_LOAD_TIMEOUT):
+        return
+    from app.log import log_exc
+
+    log_exc("界面 15 秒未加载，判定 WebView2 渲染受限制，改用 --no-sandbox 重启", "")
+    try:
+        from app.config import config
+
+        config.update({"webview_no_sandbox": True})
+    except Exception:
+        pass
+    _relaunch()
+    os._exit(0)
+
+
+def _release_mutex() -> None:
+    """重启前主动放掉单实例互斥体，否则新进程要等老进程彻底结束才能抢到。"""
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        while _MUTEX_HANDLE:
+            k32.CloseHandle(_MUTEX_HANDLE.pop())
+    except Exception:
+        _MUTEX_HANDLE.clear()
+
+
+def _relaunch() -> None:
+    _release_mutex()
+    env = dict(os.environ)
+    # 保留用户已设的 WebView2 参数（调试端口之类），只追加关沙箱
+    prev = env.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"{prev} {_NOSANDBOX_ARGS}".strip()
+    env["MEETING_MATE_RELAUNCH"] = "1"      # 告诉新进程：别再用默认沙箱、别弹"已在运行"
+    try:
+        p = subprocess.Popen([sys.executable, str(ROOT / "main.py")],
+                             cwd=str(ROOT), env=env, close_fds=True)
+        from app.log import log_exc
+
+        log_exc("已带 --no-sandbox 重启", f"子进程 pid={p.pid}", level=20)
+    except Exception as e:
+        try:
+            from app.log import log_exc
+
+            log_exc("重启失败", e)
+        except Exception:
+            pass
+
+
 def _already_running() -> bool:
     """命名互斥体保证只跑一个实例，避免重复双击录出两份文件。
 
     注意 use_last_error=True：ctypes 在两次调用之间可能重置线程的 last error，
     直接 `windll.kernel32` + `GetLastError()` 会偶发拿到 0，判成"没在运行"。
     """
+    relaunching = bool(os.environ.get("MEETING_MATE_RELAUNCH"))
     try:
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        h = k32.CreateMutexW(None, False, "meeting-mate-single-instance")
-        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
-            ctypes.windll.user32.MessageBoxW(
-                None, "meeting-mate 已经在运行了。\n\n看下屏幕右侧的小窗口。",
-                "桌面助理 · 已在运行", 0x40,
-            )
-            return True
-        _MUTEX_HANDLE.append(h)  # 持有引用，进程存活期间不释放
-        return False
+        for _ in range(8):
+            h = k32.CreateMutexW(None, False, "meeting-mate-single-instance")
+            if ctypes.get_last_error() != 183:      # ERROR_ALREADY_EXISTS
+                _MUTEX_HANDLE.append(h)             # 持有引用，进程存活期间不释放
+                return False
+            if not relaunching:
+                ctypes.windll.user32.MessageBoxW(
+                    None, "meeting-mate 已经在运行了。\n\n看下屏幕右侧的小窗口。",
+                    "桌面助理 · 已在运行", 0x40,
+                )
+                return True
+            # 自动重启时老进程可能还没退干净，等它释放互斥体再抢
+            time.sleep(0.4)
+        if relaunching:
+            # 走到这里说明互斥体还没被放掉，但它是我们自己刚触发重启的那个实例，
+            # 不会再有人录第二份音频；与其卡死不让界面出来，不如直接继续。
+            from app.log import log_exc
+
+            log_exc("重启后互斥体仍被占用，继续启动（老实例正在退出）", "", level=30)
+            return False
+        return True
     except Exception:
         return False
 
