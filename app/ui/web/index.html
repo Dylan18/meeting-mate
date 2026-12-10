@@ -162,7 +162,19 @@
         <div class="field stack">
           <label>上下文窗口</label>
           <div class="field-body">
-            <input type="number" id="inCtx" min="2" max="2000" step="1" placeholder="自动" autocomplete="off">
+            <select id="selCtx">
+              <option value="">自动（用探测值）</option>
+              <option value="4">4K</option>
+              <option value="8">8K</option>
+              <option value="16">16K</option>
+              <option value="32">32K</option>
+              <option value="64">64K</option>
+              <option value="128">128K</option>
+              <option value="256">256K</option>
+              <option value="512">512K</option>
+              <option value="1024">1M</option>
+              <option value="2048">2M</option>
+            </select>
             <p class="hint" id="ctxHint"></p>
           </div>
         </div>

@@ -260,11 +260,16 @@ main {
   display: flex; align-items: center; gap: 8px;
   padding: 5px 0; font-size: 12.5px; cursor: pointer;
 }
+/* 命中区交给外层 <label class="check">：15px 的小方框在 WebView2 里点中很难，
+   实测点方框本身经常没反应、点旁边的文字才有用。这里让 input 不参与命中判定，
+   于是整行（方框 + 文字 + 中间空隙）都算 label 的点击，走同一条激活路径。 */
 .check input {
   appearance: none; width: 15px; height: 15px; border-radius: 4px;
   border: 1.5px solid #CFD5DE; background: #fff; position: relative;
-  transition: all .15s; flex: 0 0 auto;
+  transition: all .15s; flex: 0 0 auto; pointer-events: none;
 }
+/* 方框放大一点，视觉上和原来一致但更容易被瞄准 */
+.check { min-height: 22px; }
 .check input:checked { background: var(--accent); border-color: var(--accent); }
 .check input:checked::after {
   content: ""; position: absolute; left: 4px; top: 1px;

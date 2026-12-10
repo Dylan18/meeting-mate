@@ -304,8 +304,10 @@
       $("testMsg").textContent = "";
       $("llmProfile").textContent = s.llm_profile ? "当前生效：" + s.llm_profile : "";
       $("modelList").innerHTML = "";
-      $("inCtx").value = "";
       applyLlmCap(s.llm_cap);
+      // 已保存的手填值要回显到下拉里，否则「打开设置」看起来像被重置成了自动
+      setCtxSelect((llm.overrides || {}).context_window);
+      syncCtxHint();
 
       openSheet("sheetSettings");
     } catch (e) {
@@ -361,20 +363,51 @@
       th.style.color = "#7A8494";
     }
 
-    // 上下文窗口：留空 = 用探测值，填了 = 手填优先。分块大小跟着它走。
-    const ctx = $("inCtx");
-    const ch = $("ctxHint");
-    if (ctx && ch) {
-      const k = c.context ? Math.round(c.context / 1024) : 0;
-      ctx.placeholder = k ? "自动（" + k + "K）" : "自动";
-      const src = { probe: "探测", preset: "预置", user: "手填", local: "本地默认",
-                    learned: "学习中修正", default: "默认" }[c.context_source] || "";
-      ch.textContent = k
-        ? "当前 " + k + "K" + (src ? "（" + src + "）" : "") + "。留空就用这个值；填小了会报上下文超长，填大了会把转写稿切得太碎。"
-        : "留空即按探测值自动计算分块。";
-      ch.style.color = "#7A8494";
-    }
+    // 上下文窗口：只给常用枚举，「自动」就是用探测值。分块大小跟着它走。
+    syncCtxHint();
     syncEffort();
+  }
+
+  // 把已保存的手填值放回下拉。老版本可能存过不在枚举里的值（比如 131072），
+  // 临时补一项，避免「一打开设置就变成自动」把用户的选择悄悄丢掉。
+  function setCtxSelect(bytes) {
+    const sel = $("selCtx");
+    if (!sel) return;
+    const k = bytes ? Math.round(bytes / 1024) : 0;
+    if (k) {
+      const hit = Array.prototype.some.call(sel.options, (o) => o.value === String(k));
+      if (!hit) sel.add(new Option(k + "K（已保存）", String(k)));
+    }
+    sel.value = k ? String(k) : "";
+  }
+
+  function syncCtxHint() {
+    const sel = $("selCtx");
+    const ch = $("ctxHint");
+    if (!sel || !ch) return;
+    const k0 = llmCap.context ? Math.round(llmCap.context / 1024) : 0;
+    const pick = Number(sel.value || 0);
+    const src = { probe: "探测", preset: "预置", user: "手填", local: "本地默认",
+                  learned: "学习中修正", default: "默认" }[llmCap.context_source] || "";
+    // 「自动」那一项直接把探测到的值写出来，省得用户去猜自动到底是多少。
+    // 但如果当前值本身就是手填的，就别再标成「探测值」了。
+    if (llmCap.context_source === "user") {
+      sel.options[0].textContent = "自动（跟随探测值）";
+    } else {
+      sel.options[0].textContent = k0 ? "自动（探测值 " + k0 + "K）" : "自动（按探测值）";
+    }
+    if (!pick) {
+      ch.textContent = k0
+        ? "跟随探测值 " + k0 + "K" + (src ? "（" + src + "）" : "") + "。分块按它算，一般不用改。"
+        : "跟随探测值。一般不用改。";
+    } else if (src === "user" && pick === k0) {
+      ch.textContent = "当前固定 " + pick + "K（你之前手填的）。改回「自动」即重新跟随探测值。";
+    } else if (pick < 8) {
+      ch.textContent = "固定 " + pick + "K：转写稿会被切得很碎，一天的日报要跑很多次请求。";
+    } else {
+      ch.textContent = "固定 " + pick + "K。填得比真实窗口大只会多切几块；填大了超过真实窗口才会报「上下文超长」。";
+    }
+    ch.style.color = "#7A8494";
   }
 
   async function saveSettings() {
@@ -403,11 +436,11 @@
         api_key: $("inKey").value.trim(),
         model: $("inModel").value.trim(),
         // 只存语义：开/关 + 强度档位。翻译成各家字段是后端的事。
-        // 上下文窗口按 K 填，留空传 null 表示「用探测值」，不冻结探测结果。
+        // 上下文窗口只存所选枚举值，留空（自动）传 null，表示「继续跟随探测结果」。
         overrides: {
           thinking: $("cbThink").checked ? "on" : "off",
           effort: $("selEffort").value || null,
-          context_window: $("inCtx").value ? Math.round(Number($("inCtx").value) * 1024) : null,
+          context_window: $("selCtx").value ? Number($("selCtx").value) * 1024 : null,
         },
       },
     };
@@ -744,6 +777,7 @@
     $("btnTest").addEventListener("click", testLLM);
     // 关掉思考后强度档位立刻置灰，避免「选了中却没生效」的错觉
     $("cbThink").addEventListener("change", syncEffort);
+    $("selCtx").addEventListener("change", syncCtxHint);
     $("btnEye").addEventListener("click", () => {
       const k = $("inKey");
       const hidden = k.type === "password";
