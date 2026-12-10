@@ -43,8 +43,15 @@ _REDUCE_WORKERS = 3
 _MAX_TOKENS_CAP = 8000
 # 输出触顶最多补几次额度（推理模型可能连续几档都被思考吃光）
 _TOKENS_BUMPS = 3
-# 已经确认不支持 enable_thinking 的模型名（第一次 400 后就别再加这个字段）
+# 已经确认不支持 enable_thinking 的模型名（第一次被拒后就别再加这个字段）
 _NO_THINKING: set[str] = set()
+# 服务端报过 "max_tokens 太大" 的模型，记住它实际能接受的上限
+# （换模型是常事：glm-4-flash 这类上限只有 4K，直接发 8000 会被 400 打回）
+_MODEL_OUTPUT_CAP: dict[str, int] = {}
+
+
+def _output_cap(model: str) -> int:
+    return min(_MAX_TOKENS_CAP, _MODEL_OUTPUT_CAP.get(model, _MAX_TOKENS_CAP))
 _RETRY_STATUS = {408, 409, 425, 429, 500, 502, 503, 504}
 # 内容风控是概率性的：同一段文本重复请求，实测约 1/3 会被拒。所以这类
 # "拒绝"要当临时故障重试，绝不能当成模型回答写进纪要。
@@ -97,13 +104,14 @@ def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
                 continue
             raise LLMRefused(content.strip()[:160] or "请求被服务端拒绝")
         if finish == "length":
-            if bumps < _TOKENS_BUMPS and budget < _MAX_TOKENS_CAP:
+            cap = _output_cap(c.get("model") or "")
+            if bumps < _TOKENS_BUMPS and budget < cap:
                 # 推理模型（本地 local_llm 就是）把「思考」也算进 max_tokens：
                 # 额度不够时它会闷头想完整整一档，正文一个字都不剩。所以补额度不能
                 # 只按倍数放大，还要加上它这次实际烧掉的思考量，再留一截给正文。
                 think = int((usage.get("completion_tokens_details") or {})
                             .get("reasoning_tokens") or 0)
-                budget = min(_MAX_TOKENS_CAP, max(int(budget * 1.8), budget + think + 700))
+                budget = min(cap, max(int(budget * 1.8), budget + think + 700))
                 bumps += 1
                 log_exc("llm.chat 输出触顶，加大额度重试",
                         f"{max_tokens} → {budget}（本次思考 {think} tokens）", level=30)
@@ -113,6 +121,10 @@ def chat(messages: list[dict], max_tokens: int = 2400, temperature: float = 0.3,
                 raise LLMError("模型把输出额度全用在思考上了，没有产出正文")
             # 拉满还截断：保留已有内容，但必须让用户知道少了尾巴
             return "> ⚠️ 输出达到模型上限，以下内容可能不完整，建议缩短录音时长后重试。\n\n" + _clean(content)
+        if not content.strip():
+            # 200 + finish=stop + 空正文：换模型后常见的坑（把答案塞进 reasoning_content，
+            # 或网关吞掉了正文）。不能当成功返回，否则又是一份空日报。
+            raise LLMError("模型返回了空内容（可能是该模型把正文放进了 reasoning 字段）")
         return _clean(content)
 
 
@@ -157,17 +169,35 @@ def _request(c: dict, messages: list[dict], max_tokens: int,
         else:
             if r.status_code == 200:
                 return _parse(r)
-            if r.status_code in (400, 422) and "chat_template_kwargs" in payload:
-                # 这个服务端不认这个字段：记住并立刻去掉重发，别让用户看到 400
+            body = (r.text or "")[:400]
+            low = body.lower()
+            # 换模型最常见的两种拒绝：额度超过它的输出上限、不认扩展字段。
+            # 两种都先自救（砍额度 / 去掉字段）再重发，别让用户看到一串报错。
+            # 顺序不能反：额度超限的报文里也有 "max_tokens"，先判它，否则会把
+            # 一次额度问题误记成"这个服务端不支持 enable_thinking"，以后白白不关思考。
+            if r.status_code in (400, 422) and any(
+                    k in low for k in ("max_tokens", "max_completion_tokens", "too large", "上限")):
+                cap = _MODEL_OUTPUT_CAP.get(model, _MAX_TOKENS_CAP)
+                clamped = max(1024, min(cap // 2, 4096))
+                if payload["max_tokens"] > clamped:
+                    _MODEL_OUTPUT_CAP[model] = clamped
+                    log_exc("llm 报额度超限，按服务端能力下调",
+                            f"{model}：{payload['max_tokens']} → {clamped}（{body[:80]}）", level=30)
+                    payload["max_tokens"] = clamped
+                    last = LLMError(f"接口返回 {r.status_code}")
+                    continue
+            # 401/403/429 是鉴权与限流，跟字段无关，不去猜
+            if "chat_template_kwargs" in payload and r.status_code not in (401, 403, 429):
                 _NO_THINKING.add(model)
                 payload.pop("chat_template_kwargs", None)
-                log_exc("llm 服务端不支持 enable_thinking，已自动退回默认", model, level=20)
+                log_exc("llm 服务端不支持 enable_thinking，已自动退回默认",
+                        f"{model}：{r.status_code} {body[:120]}", level=20)
                 last = LLMError(f"接口返回 {r.status_code}")
                 continue
             if r.status_code in _RETRY_STATUS and attempt < 2:
                 last = LLMError(f"接口返回 {r.status_code}")
             else:
-                raise LLMError(f"接口返回 {r.status_code}：{r.text[:400]}")
+                raise LLMError(f"接口返回 {r.status_code}：{body}")
         # 指数退避：1s → 3s
         time.sleep(1.5 ** attempt)
     raise last or LLMError("请求失败")

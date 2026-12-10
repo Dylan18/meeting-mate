@@ -226,3 +226,69 @@ def test_chat_falls_back_when_server_rejects_thinking_flag(monkeypatch):
     assert out == "正文"
     assert "chat_template_kwargs" not in payloads[-1]
     assert "m400" in llm._NO_THINKING
+
+
+# ---------------------------------------------------------------- 换模型时的兼容性
+# 设置面板里能一键切的几家网关（DeepSeek / 通义 / Kimi / 智谱 / 硅基 / Ollama）行为各不相同：
+# 有的直接忽略未知字段，有的 400 报错，有的连 max_tokens 都只给 4K。换过去不能把功能弄坏。
+
+
+def test_switching_to_gateway_that_ignores_unknown_field(monkeypatch):
+    """大多数中转网关会静默忽略 chat_template_kwargs —— 正常出结果，不该记进黑名单。"""
+    seen = {}
+
+    def fake_post(url, **kw):
+        seen.update(__import__("json").loads(kw["data"]))
+        return _ok("日报正文")
+
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+    out = llm.chat([{"role": "user", "content": "x"}], max_tokens=100,
+                   cfg=dict(CFG, model="ignores-everything"))
+    assert out == "日报正文"
+    assert "ignores-everything" not in llm._NO_THINKING
+
+
+def test_switching_to_gateway_that_500s_on_unknown_field(monkeypatch):
+    """有的网关不是 400 而是 500（内部反序列化炸了）。同样要能自动退回。"""
+    def fake_post(url, **kw):
+        body = __import__("json").loads(kw["data"])
+        if "chat_template_kwargs" in body:
+            return FakeResp(500, text='{"error":"failed to parse request body"}')
+        return _ok("日报正文")
+
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+    out = llm.chat([{"role": "user", "content": "x"}], max_tokens=100,
+                   cfg=dict(CFG, model="m500"))
+    assert out == "日报正文"
+    assert "m500" in llm._NO_THINKING
+
+
+def test_switching_to_model_with_small_output_cap(monkeypatch):
+    """glm-4-flash 这类输出上限只有 4K：发 8000 会被打回，要能自己砍到能用的额度。"""
+    budgets = []
+
+    def fake_post(url, **kw):
+        body = __import__("json").loads(kw["data"])
+        budgets.append(body["max_tokens"])
+        if body["max_tokens"] > 4096:
+            return FakeResp(400, text='{"error":{"code":"1214","message":"max_tokens is too large"}}')
+        return _ok_usage("完整正文", finish="length", reasoning=2000)
+
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+    out = llm.chat([{"role": "user", "content": "x"}], max_tokens=8000,
+                   cfg=dict(CFG, model="small-cap"))
+    assert out.endswith("完整正文")          # 触顶但仍保留了正文，带横幅
+    assert llm._MODEL_OUTPUT_CAP["small-cap"] <= 4096
+    # 前两次是探路（服务端拒了），学会上限之后不能再发超限额度
+    assert budgets[0] > 4096 and budgets[-1] <= 4096, budgets
+    assert "small-cap" not in llm._NO_THINKING, "额度问题被误判成不支持 enable_thinking"
+
+
+def test_empty_body_with_stop_raises(monkeypatch):
+    """200 + finish=stop + 空正文（正文塞进 reasoning_content）→ 报错，不写空日报。"""
+    monkeypatch.setattr(llm.requests, "post",
+                        lambda *a, **k: FakeResp(200, {
+                            "choices": [{"message": {"content": "", "reasoning_content": "思考…"},
+                                         "finish_reason": "stop"}]}))
+    with pytest.raises(llm.LLMError):
+        llm.chat([{"role": "user", "content": "x"}], max_tokens=100, cfg=CFG)
