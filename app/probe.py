@@ -17,6 +17,9 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
+import time
 from collections.abc import Callable
 
 import requests
@@ -31,6 +34,15 @@ Progress = Callable[[str], None]
 # 会被误判成「本来就不思考」，到了晚上真跑日报才发现额度全被思考吃了。
 _PROBE_PROMPT = "请先简要写出你的推理步骤，然后回答：一个数加上 1 等于 2，这个数是几？只回复数字。"
 _CAP_ERR = ("max_tokens", "max_completion_tokens", "too large", "maximum", "上限", "exceed")
+# 探测期间只允许一个探测在跑（见 detect 的注释）
+_probe_lock = threading.Lock()
+# 网关重启、被限流、反代抖一下都会吐这几个码，重试基本能过
+_RETRY_STATUS = {429, 502, 503, 504}
+# 有的网关把「模型不存在」也包成 503（body 里带 model_not_found / 无可用渠道）：
+# 这种重试一百次也没用，得直接告诉用户名字写错了。
+_MODEL_ERR = re.compile(
+    r"model_not_found|no available|无可用渠道|model .{0,20}not (?:found|exist)|"
+    r"does not exist|invalid model", re.I)
 _FIELD_ERR = ("not supported", "unsupported", "unknown field", "extra fields",
               "not permitted", "unrecognized")
 
@@ -50,26 +62,41 @@ def timeout(cfg: dict) -> int:
 def _post(cfg: dict, payload: dict) -> tuple[int, str, dict | None]:
     base = (cfg.get("base_url") or "").rstrip("/")
     url = base + "/chat/completions" if not base.endswith("/chat/completions") else base
-    try:
-        r = requests.post(
-            url,
-            headers={"Authorization": f"Bearer {cfg['api_key']}",
-                     "Content-Type": "application/json"},
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            timeout=timeout(cfg),
-        )
-    except requests.exceptions.Timeout as e:
-        raise LLMError("请求超时，检查网络或换个小一点的模型") from e
-    except requests.exceptions.RequestException as e:
-        raise LLMError(f"网络错误：{e}") from e
-    body = (r.text or "")[:600]
-    data = None
-    if r.status_code == 200:
+    last: Exception | None = None
+    for attempt in range(3):
         try:
-            data = r.json()
-        except Exception:
-            raise LLMError(f"返回的不是 JSON：{body[:160]}") from None
-    return r.status_code, body, data
+            r = requests.post(
+                url,
+                headers={"Authorization": f"Bearer {cfg['api_key']}",
+                         "Content-Type": "application/json"},
+                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                timeout=timeout(cfg),
+            )
+        except requests.exceptions.Timeout as e:
+            # 超时不再重试：一次就已经等满 timeout 了，再等一遍只会让人以为界面卡死
+            raise LLMError("请求超时，检查网络或换个小一点的模型") from e
+        except requests.exceptions.RequestException as e:
+            # 连不上多半是网关正在重启/反代抖动，退一步再试，别一上来就报错
+            last = e
+            if attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise LLMError(f"网络错误：{e}") from e
+        body = (r.text or "")[:600]
+        if r.status_code in _RETRY_STATUS and attempt < 2 and not _MODEL_ERR.search(body):
+            time.sleep(0.8 * (attempt + 1))
+            last = LLMError(f"接口返回 {r.status_code}")
+            continue
+        # 模型名不对（哪怕包成 503）也直接返回，让 _baseline 给出「模型不可用」的人话，
+        # 而不是在这里退避重试三次再丢一个裸状态码
+        data = None
+        if r.status_code == 200:
+            try:
+                data = r.json()
+            except Exception:
+                raise LLMError(f"返回的不是 JSON：{body[:160]}") from None
+        return r.status_code, body, data
+    raise LLMError(f"网络错误：{last}")
 
 
 def _payload(cfg: dict, model: str, field: str, budget: int,
@@ -160,6 +187,10 @@ def _baseline(cfg: dict, model: str, field: str, start: int) -> tuple[int, str, 
                 raise LLMError(f"鉴权失败（{st}），检查 API Key：{body[:120]}")
             if st == 404:
                 raise LLMError(f"接口或模型不存在（404），检查地址与模型名：{body[:120]}")
+            if _MODEL_ERR.search(low):
+                # 网关把「这个模型没渠道」包成 400/503 之类的很常见，报文对用户毫无意义
+                raise LLMError(f"模型「{model}」在这个网关不可用，检查模型名是否写对、"
+                               f"或服务商是否开放了它（{st}）：{body[:120]}")
             if st == 429:
                 raise LLMError("被限流（429），稍后再试")
             last = body
@@ -199,6 +230,22 @@ def _dialect_patch(dialect: str) -> dict:
 
 
 def detect(cfg: dict, progress: Progress | None = None, apply: bool = True) -> tuple[dict, str]:
+    """探测并（默认）写回档案。返回 (最终能力, 一句人话摘要)。
+
+    同一时刻只允许一个探测：保存设置会自动在后台探一次，用户紧接着点「测试并
+    检测能力」就是两个探测并发打同一个网关，本地小服务很容易被拖慢、超时甚至
+    拒连（表现成「检测报错」）。后到的等前一个跑完即可。
+    """
+    if not _probe_lock.acquire(timeout=150):
+        raise LLMError("上一次检测还没结束，稍等几秒再试")
+    try:
+        return _detect(cfg, progress, apply)
+    finally:
+        _probe_lock.release()
+
+
+def _detect(cfg: dict, progress: Progress | None = None,
+            apply: bool = True) -> tuple[dict, str]:
     """探测并（默认）写回档案。返回 (最终能力, 一句人话摘要)。"""
     base = (cfg.get("base_url") or "").rstrip("/")
     model = (cfg.get("model") or "").strip()

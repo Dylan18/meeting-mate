@@ -150,3 +150,51 @@ def test_detect_requires_model_and_key():
         probe.detect({"base_url": "http://fake/v1", "api_key": "sk"})
     with pytest.raises(LLMError):
         probe.detect({"base_url": "http://fake/v1", "model": "m"})
+
+
+def test_model_not_found_disguised_as_503_is_not_retried(monkeypatch):
+    """有的网关把「模型不存在」包成 503 + model_not_found：重试没用，要说人话。
+
+    真实报文：{"error":{"code":"model_not_found","message":"分组 default 下模型
+    xxx 无可用渠道（distributor）"}}，用户看到这个只会以为「测试坏了」。
+    """
+    calls = _post_script(monkeypatch, lambda body: Resp(
+        503, text='{"error":{"code":"model_not_found","message":"无可用渠道"}}'))
+    monkeypatch.setattr(probe.time, "sleep", lambda *_: None)
+    with pytest.raises(LLMError) as ei:
+        probe.detect(CFG)
+    msg = str(ei.value)
+    assert "不可用" in msg and "模型名" in msg
+    assert len(calls) == 1, "模型名错的时候不该退避重试"
+
+
+def test_gateway_hiccup_503_is_retried(monkeypatch):
+    """网关重启吐的裸 503 是暂时性的，应该自己再试，别让用户看到红字。"""
+    calls = _post_script(monkeypatch, lambda body: Resp(503, text="upstream busy")
+                         if len(calls) < 2 else _ok(reasoning=0))
+    monkeypatch.setattr(probe.time, "sleep", lambda *_: None)
+    prof, _ = probe.detect(CFG)
+    assert prof["thinking"]["mode"] == "none"
+    assert len(calls) == 2, "第一次 503 应自动重试一次，第二次拿到 200 就够"
+
+
+def test_concurrent_detect_is_serialized(monkeypatch):
+    """保存设置会在后台探一次，用户紧接着点「测试」：两个探测不能同时打网关。"""
+    import threading as th
+    gate = th.Event()
+    entered = th.Event()
+
+    def slow(body):
+        entered.set()
+        gate.wait(5)
+        return _ok(reasoning=0)
+
+    _post_script(monkeypatch, slow)
+    t = th.Thread(target=probe.detect, args=(CFG,), daemon=True)
+    t.start()
+    assert entered.wait(3)
+    # 第二个探测应该被锁挡在外面，而不是并发发请求
+    assert probe._probe_lock.locked()
+    gate.set()
+    t.join(5)
+    assert not probe._probe_lock.locked()

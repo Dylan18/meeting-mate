@@ -320,8 +320,13 @@ main {
 }
 .presets button:hover { background: #E8EEFB; color: var(--accent); border-color: #D3E0FF; }
 
-.test-row { display: flex; align-items: center; gap: 10px; margin-top: 11px; }
-.test-msg { font-size: 11px; color: var(--text3); }
+.test-row { display: flex; align-items: center; gap: 10px; margin-top: 11px; flex-wrap: wrap; }
+/* 检测结果经常上百字（上下文/输出/思考/跳过哪些写法），单行会被挤到溢出，
+   干脆让它独占一行、自动换行 */
+.test-msg {
+  font-size: 11px; color: var(--text3);
+  flex: 1 1 100%; min-width: 0; line-height: 1.6; word-break: break-word;
+}
 
 .sheet-foot {
   flex: 0 0 58px; display: flex; gap: 10px; padding: 0 16px;

@@ -114,7 +114,9 @@ def main() -> None:
     if config.get("webview_no_sandbox"):
         # 上次启动时渲染进程起不来（界面一片空白），记下来了：这次直接关沙箱。
         # 只放我们自己通过 127.0.0.1 端出来的页面，风险面很小。
-        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = _NOSANDBOX_ARGS
+        # 追加而不是覆盖：用户/调试时设的其它参数（--remote-debugging-port 之类）要保留。
+        _prev_args = os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "").strip()
+        os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"{_prev_args} {_NOSANDBOX_ARGS}".strip()
 
     saved_pos = config.get("window_pos")
     if isinstance(saved_pos, (list, tuple)) and len(saved_pos) == 2:

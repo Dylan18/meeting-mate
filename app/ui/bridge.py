@@ -97,6 +97,21 @@ def _body_of(md: str) -> str:
     return "\n".join(out).strip()
 
 
+# 这几类失败多半是网关抖一下/限流/超时，界面上自动重试一次往往就过了，
+# 用户不必看懂报文（真出问题时日志里有完整记录）。
+_TRANSIENT_HINTS = ("超时", "timeout", "网络错误", "connection", "502", "503", "504",
+                    "429", "限流", "还没结束")
+# 这些是「配置问题」，重试一百次也一样，别让界面白等一轮
+_PERMANENT_HINTS = ("模型「", "模型名", "鉴权", "API Key", "404", "未配置", "未填", "不可用")
+
+
+def _is_transient(msg: str) -> bool:
+    if any(k in msg for k in _PERMANENT_HINTS):
+        return False
+    low = msg.lower()
+    return any(k in low for k in _TRANSIENT_HINTS)
+
+
 class Bridge:
     def __init__(self, start_scheduler: bool = True):
         self.events: list[dict] = []
@@ -349,6 +364,9 @@ class Bridge:
             prof, summary = probe.detect(merged)
             th = prof.get("thinking") or {}
             return {"ok": True, "msg": "连接成功 · " + summary, "profile": prof,
+                    # 界面上「当前生效」那行只放能力摘要，别把整段说明（跳过了哪些写法、
+                    # 有几个候选模型）也塞进去，那行会撑成三行
+                    "desc": model_profile.describe(prof),
                     "llm_cap": {
                         "thinking": th.get("mode") or "none",
                         "dialect": th.get("dialect") or "none",
@@ -359,7 +377,12 @@ class Bridge:
                         "context_source": prof.get("source") or "",
                     }}
         except Exception as e:
-            return {"ok": False, "msg": str(e)[:200]}
+            # 以前这里只把消息回给界面，日志里一点痕迹都没有 —— 报错时根本没法复查。
+            log_exc("LLM 检测失败",
+                    f"model={merged.get('model')} base={merged.get('base_url')} → {e}",
+                    level=30)
+            msg = str(e)[:200]
+            return {"ok": False, "msg": msg, "transient": _is_transient(msg)}
 
     def list_llm_models(self, cfg: dict | None = None) -> dict:
         """模型名候选：让用户从列表里挑，而不是背模型 id。"""

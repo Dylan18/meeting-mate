@@ -478,15 +478,26 @@
         list.innerHTML = "";
         ((m && m.models) || []).slice(0, 300).forEach((id) => list.appendChild(new Option(id, id)));
       }).catch(() => {});
-      const r = await api.test_llm(cfg);
+      const r0 = await api.test_llm(cfg);
+      let r = r0;
+      // 网关抖一下（超时 / 限流 / 刚好在重启）时，别直接把红字甩给用户，先自己再试一次
+      if (r && r.ok === false && r.transient) {
+        msg.textContent = "刚才没成功（" + (r.msg || "网络问题") + "），正在自动重试…";
+        await new Promise((ok) => setTimeout(ok, 1200));
+        r = await api.test_llm(cfg);
+      }
+      if (!r) throw new Error("接口没有返回结果");
       msg.textContent = r.msg || (r.ok ? "连接成功" : "失败");
       msg.style.color = r.ok ? "#12A150" : "#E5484D";
       if (r.ok && r.profile) {
-        $("llmProfile").textContent = "当前生效：" + (r.msg || "").replace(/^连接成功 · /, "");
+        $("llmProfile").textContent = "当前生效：" +
+          (r.desc || (r.msg || "").replace(/^连接成功 · /, ""));
         applyLlmCap(r.llm_cap);
       }
     } catch (e) {
-      msg.textContent = "测试失败";
+      // 以前这里只写「测试失败」，什么原因都看不到，也没进日志
+      report("testLLM: " + (e && e.message));
+      msg.textContent = "测试失败：" + ((e && e.message) || "未知错误");
       msg.style.color = "#E5484D";
     }
     btn.disabled = false;
