@@ -186,8 +186,10 @@ def _request(c: dict, messages: list[dict], max_tokens: int,
                     payload["max_tokens"] = clamped
                     last = LLMError(f"接口返回 {r.status_code}")
                     continue
-            # 401/403/429 是鉴权与限流，跟字段无关，不去猜
-            if "chat_template_kwargs" in payload and r.status_code not in (401, 403, 429):
+            # 401/403/429 是鉴权与限流，跟字段无关，不去猜；
+            # 上下文超长也不该怪字段（去掉字段这一块照样装不下），交给上层拆块
+            if ("chat_template_kwargs" in payload and r.status_code not in (401, 403, 429)
+                    and not _CONTEXT_PAT.search(body)):
                 _NO_THINKING.add(model)
                 payload.pop("chat_template_kwargs", None)
                 log_exc("llm 服务端不支持 enable_thinking，已自动退回默认",
@@ -250,6 +252,23 @@ def _chunk(text: str, size: int = CHUNK_CHARS) -> list[str]:
     return chunks or [text]
 
 
+_CONTEXT_PAT = re.compile(
+    r"context[ _]length|maximum context|too long|reduce the length|"
+    r"输入(?:长度|过长)|超(?:出|过).{0,6}(?:长度|上限)|token limit", re.IGNORECASE)
+
+
+def _split_half(text: str) -> list[str]:
+    """把一块文本按行（没有行就按字符）对半切开，用于模型上下文装不下的情况。"""
+    lines = text.splitlines()
+    if len(lines) >= 2:
+        mid = len(lines) // 2
+        return ["\n".join(lines[:mid]), "\n".join(lines[mid:])]
+    if len(text) >= 2:
+        mid = len(text) // 2
+        return [text[:mid], text[mid:]]
+    return [text]
+
+
 def _reduce(chunks: list[str], style_hint: str, cfg: dict | None = None,
             progress: Callable[[str], None] | None = None) -> str:
     if len(chunks) == 1:
@@ -258,18 +277,32 @@ def _reduce(chunks: list[str], style_hint: str, cfg: dict | None = None,
     total = len(chunks)
     done = 0
 
+    def digest(chunk: str, label: str) -> str:
+        try:
+            return chat(
+                [
+                    {"role": "system", "content": "你是会议记录助手。下面是长转写稿的第 "
+                     f"{label} 段，请提炼要点，保留具体名称、数字、结论与待办。不要写前言。"},
+                    {"role": "user", "content": chunk},
+                ],
+                max_tokens=1200,
+                temperature=0.2,
+                cfg=cfg,
+            )
+        except LLMError as e:
+            # 换小上下文的模型（比如 Kimi 8k）时，CHUNK_CHARS=9000 这一块可能装不下。
+            # 报错就说明不是「换模型不行」，而是块太大：对半切开重来。
+            if len(chunk) <= 800 or not _CONTEXT_PAT.search(str(e)):
+                raise
+            log_exc("llm 上下文装不下这一块，对半切分重试",
+                    f"{label}：{len(chunk)} 字 → 2 块（{str(e)[:100]}）", level=30)
+            halves = _split_half(chunk)
+            return "\n\n".join(_strip_banner(digest(h, f"{label}-{k + 1}"))
+                               for k, h in enumerate(halves))
+
     def one(i: int) -> str:
         nonlocal done
-        out = chat(
-            [
-                {"role": "system", "content": "你是会议记录助手。下面是长转写稿的第 "
-                 f"{i + 1}/{total} 段，请提炼要点，保留具体名称、数字、结论与待办。不要写前言。"},
-                {"role": "user", "content": chunks[i]},
-            ],
-            max_tokens=1200,
-            temperature=0.2,
-            cfg=cfg,
-        )
+        out = digest(chunks[i], f"{i + 1}/{total}")
         done += 1
         if progress:
             try:

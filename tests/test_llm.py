@@ -29,6 +29,10 @@ CFG = {"base_url": "http://fake/v1", "api_key": "sk-test", "model": "m", "timeou
 @pytest.fixture(autouse=True)
 def no_sleep(monkeypatch):
     monkeypatch.setattr(llm.time, "sleep", lambda *_: None)
+    # 这两个是跨请求累积的进程级缓存，用例之间必须隔离，
+    # 否则前一个用例「服务端 500」会把 CFG 里的模型名记进黑名单，影响后面的判断
+    monkeypatch.setattr(llm, "_NO_THINKING", set())
+    monkeypatch.setattr(llm, "_MODEL_OUTPUT_CAP", {})
 
 
 def test_chunk_preserves_single_huge_line():
@@ -292,3 +296,36 @@ def test_empty_body_with_stop_raises(monkeypatch):
                                          "finish_reason": "stop"}]}))
     with pytest.raises(llm.LLMError):
         llm.chat([{"role": "user", "content": "x"}], max_tokens=100, cfg=CFG)
+
+
+def test_reduce_halves_chunk_when_context_too_small(monkeypatch):
+    """换到小上下文模型（Kimi 8k 之类）时，9000 字一块装不下 → 对半切开重来。
+
+    报错不是「换模型不行」，而是块太大；自己拆开就行，不用用户去改配置。
+    """
+    import json as _json
+
+    seen = []
+
+    def fake_post(url, **kw):
+        user = _json.loads(kw["data"])["messages"][-1]["content"]
+        seen.append(len(user))
+        if len(user) > 3000:
+            return FakeResp(400, text='{"error":{"message":"This model\'s maximum context length is 8192 tokens"}}')
+        return _ok("要点")
+
+    monkeypatch.setattr(llm.requests, "post", fake_post)
+    out = llm._reduce(["字" * 6000, "字" * 6000], "风格", cfg=CFG)
+    assert "要点" in out
+    # 每块先用原尺寸探一次（注定被拒），拆开后的请求都必须落在能装下的长度内
+    assert len([s for s in seen if s > 3000]) <= 2, f"探路次数过多: {seen}"
+    assert all(s <= 3000 for s in seen[-2:]), f"切完还是超长: {seen}"
+
+
+def test_reduce_does_not_swallow_other_errors(monkeypatch):
+    """鉴权失败这类错误不能被当成「块太大」去切分，必须原样抛出。"""
+    monkeypatch.setattr(llm.requests, "post",
+                        lambda *a, **k: FakeResp(401, text='{"error":"invalid api key"}'))
+    with pytest.raises(llm.LLMError) as ei:
+        llm._reduce(["甲" * 6000, "乙" * 6000], "风格", cfg=CFG)
+    assert "401" in str(ei.value)
