@@ -400,12 +400,12 @@
       ch.textContent = k0
         ? "跟随探测值 " + k0 + "K" + (src ? "（" + src + "）" : "") + "。分块按它算，一般不用改。"
         : "跟随探测值。一般不用改。";
-    } else if (src === "user" && pick === k0) {
+    } else if (llmCap.context_source === "user" && pick === k0) {
       ch.textContent = "当前固定 " + pick + "K（你之前手填的）。改回「自动」即重新跟随探测值。";
     } else if (pick < 8) {
       ch.textContent = "固定 " + pick + "K：转写稿会被切得很碎，一天的日报要跑很多次请求。";
     } else {
-      ch.textContent = "固定 " + pick + "K。填得比真实窗口大只会多切几块；填大了超过真实窗口才会报「上下文超长」。";
+      ch.textContent = "固定 " + pick + "K：分块按它重算。比真实窗口填得小只是多切几块，填得超过真实窗口才会报「上下文超长」。";
     }
     ch.style.color = "#7A8494";
   }
