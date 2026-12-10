@@ -304,6 +304,7 @@
       $("testMsg").textContent = "";
       $("llmProfile").textContent = s.llm_profile ? "当前生效：" + s.llm_profile : "";
       $("modelList").innerHTML = "";
+      $("inCtx").value = "";
       applyLlmCap(s.llm_cap);
 
       openSheet("sheetSettings");
@@ -359,6 +360,20 @@
       th.textContent = "日报/纪要是改写任务，一般建议关闭，省时间也省额度。";
       th.style.color = "#7A8494";
     }
+
+    // 上下文窗口：留空 = 用探测值，填了 = 手填优先。分块大小跟着它走。
+    const ctx = $("inCtx");
+    const ch = $("ctxHint");
+    if (ctx && ch) {
+      const k = c.context ? Math.round(c.context / 1024) : 0;
+      ctx.placeholder = k ? "自动（" + k + "K）" : "自动";
+      const src = { probe: "探测", preset: "预置", user: "手填", local: "本地默认",
+                    learned: "学习中修正", default: "默认" }[c.context_source] || "";
+      ch.textContent = k
+        ? "当前 " + k + "K" + (src ? "（" + src + "）" : "") + "。留空就用这个值；填小了会报上下文超长，填大了会把转写稿切得太碎。"
+        : "留空即按探测值自动计算分块。";
+      ch.style.color = "#7A8494";
+    }
     syncEffort();
   }
 
@@ -388,9 +403,11 @@
         api_key: $("inKey").value.trim(),
         model: $("inModel").value.trim(),
         // 只存语义：开/关 + 强度档位。翻译成各家字段是后端的事。
+        // 上下文窗口按 K 填，留空传 null 表示「用探测值」，不冻结探测结果。
         overrides: {
           thinking: $("cbThink").checked ? "on" : "off",
           effort: $("selEffort").value || null,
+          context_window: $("inCtx").value ? Math.round(Number($("inCtx").value) * 1024) : null,
         },
       },
     };

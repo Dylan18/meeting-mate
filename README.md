@@ -126,15 +126,15 @@ python -m venv .venv
 
 探测结果落在 `data/model_profiles.json`（按 `接口地址 + 模型名` 分开记，同一个模型名在不同网关是两份能力）。**没点测试也没关系**：保存后会自动在后台探一次，运行期遇到额度/字段/上下文报错还会继续修正，只是第一次可能慢一点。
 
-设置里的**「思考」开关**和**「推理强度」**就是这套档案的出口：你只表达「开还是关、想得多深」，具体发哪个字段由档案决定。模型只支持开关不分档时，强度那栏会置灰并说明原因；强制思考的模型（Kimi K3、Gemini Pro 等）开关会锁住并标红提示。
+设置里的**「思考」开关**、**「推理强度」**和**「上下文窗口」**就是这套档案的出口：你只表达「开还是关、想得多深、窗口多大」，具体发哪个字段、切多大块由档案决定。模型只支持开关不分档时，强度那栏会置灰并说明原因；强制思考的模型（Kimi K3、Gemini Pro 等）开关会锁住并标红提示。上下文窗口留空就用探测值，填了按你填的算（分块同步变化）。
 
 只有在探测判断错了、或你想给某个模型强制开思考时，才需要动 `settings.json` 里的 `llm.overrides`（手填值优先级最高）：
 
 ```json
-"llm": { "overrides": { "thinking": "on", "effort": "high", "max_output_tokens": 8192 } }
+"llm": { "overrides": { "thinking": "on", "effort": "high", "context_window": 131072, "max_output_tokens": 8192 } }
 ```
 
-`thinking` 取 `off` / `on` / `none`（不干涉），`effort` 取 `minimal` / `low` / `medium` / `high` / `max`。
+`thinking` 取 `off` / `on` / `none`（不干涉），`effort` 取 `minimal` / `low` / `medium` / `high` / `max`，`context_window` / `max_output_tokens` 填 token 数（界面上窗口按 K 填，1K = 1024）。
 
 ### 2. 确认音源
 
@@ -284,6 +284,12 @@ CI（GitHub Actions）在每次 push 时跑 lint + 测试 + 导入冒烟，配�
 ---
 
 ## 更新日志
+
+### v1.2.9
+
+- 设置里新增**「上下文窗口」**（按 K 填，留空即用探测值）：分块大小直接按它反推，探测不准时可以手动纠正
+- 清空输入框会回到自动，不会把上次手填的值钉死在配置里
+- 范围夹在 2K–2M，超出会被钳制，避免手误填成 9000 直接把请求打超长
 
 ### v1.2.8
 

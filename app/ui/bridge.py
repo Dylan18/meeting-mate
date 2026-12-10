@@ -234,7 +234,8 @@ class Bridge:
         """
         if not config.llm_ready():
             return {"thinking": "none", "dialect": "none", "effort": None,
-                    "effort_supported": False, "forced": False}
+                    "effort_supported": False, "forced": False,
+                    "context": 0, "context_source": ""}
         prof = model_profile.resolve()
         th = prof.get("thinking") or {}
         mode = th.get("mode") or "none"
@@ -244,6 +245,9 @@ class Bridge:
             "effort": prof.get("effort"),
             "effort_supported": model_profile.supports_effort(prof),
             "forced": mode == "forced",
+            # 上下文窗口：界面显示当前生效值，留空就用它；填了按手填算（分块同时变）
+            "context": int(prof.get("context_window") or 0),
+            "context_source": prof.get("source") or "",
         }
 
     def save_settings(self, patch: dict) -> dict:
@@ -351,6 +355,8 @@ class Bridge:
                         "effort": prof.get("effort"),
                         "effort_supported": model_profile.supports_effort(prof),
                         "forced": th.get("mode") == "forced",
+                        "context": int(prof.get("context_window") or 0),
+                        "context_source": prof.get("source") or "",
                     }}
         except Exception as e:
             return {"ok": False, "msg": str(e)[:200]}

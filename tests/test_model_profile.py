@@ -186,3 +186,30 @@ def test_describe_shows_effort_label():
     p = mp.resolve({"base_url": "https://api.openai.com/v1", "model": "gpt-5",
                     "overrides": {"thinking": "on", "effort": "low"}})
     assert "强度 低" in mp.describe(p)
+
+
+# ---------------------------------------------------------------- 上下文窗口手填
+def test_context_override_wins_over_probe():
+    p = mp.resolve({"base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat",
+                    "overrides": {"context_window": 131072}})
+    assert p["context_window"] == 131072
+    assert p["source"] == "user"
+    # 分块要跟着手填的窗口一起变，否则填了也白填
+    assert mp.chunk_chars(p) > mp.chunk_chars(mp.resolve(
+        {"base_url": "https://api.deepseek.com/v1", "model": "moonshot-v1-8k"}))
+
+
+def test_clearing_context_override_falls_back_to_preset():
+    """界面上把「上下文窗口」清空要真的回到自动，不能被旧值钉死。"""
+    cfg = {"base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat",
+           "overrides": {"context_window": 131072}}
+    assert mp.resolve(cfg)["context_window"] == 131072
+    cfg["overrides"]["context_window"] = None
+    mp.reset_cache()
+    assert mp.resolve(cfg)["context_window"] == mp.preset(BASE, "deepseek-chat")["context_window"]
+
+
+def test_context_override_is_clamped_to_sane_range():
+    tiny = mp.resolve({"base_url": BASE, "model": "local_llm",
+                       "overrides": {"context_window": 512}})
+    assert tiny["context_window"] >= 2048
